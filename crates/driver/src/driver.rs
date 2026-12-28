@@ -22,7 +22,7 @@ use crate::asio_abi::{
     ASE_HW_MALFUNCTION, ASE_INVALID_MODE, ASE_INVALID_PARAMETER, ASE_NOT_PRESENT, ASE_OK,
     ASIO_FALSE, ASIO_TRUE, AsioBool, AsioBufferInfo, AsioCallbacks, AsioChannelInfo,
     AsioClockSource, AsioError, AsioSampleRate, AsioSamples, AsioTimeStamp, IAsioVtbl,
-    K_ASIO_RESET_REQUEST, K_ASIO_SELECTOR_SUPPORTED, to_asio_sample_type, write_c_string,
+    to_asio_sample_type, write_c_string,
 };
 use crate::com::{
     CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count, module_handle,
@@ -30,6 +30,7 @@ use crate::com::{
 use crate::drift::{recommended_ring_frames, recommended_target_frames};
 use crate::engine::{AudioEngine, ChannelBinding, EngineStartParams, SharedTelemetry};
 use crate::ffi_guard;
+use crate::hotplug::{HotplugWatcher, ResetTrigger, WatchedEndpoints, send_host_reset_request};
 use crate::ipc_server::{IpcHandler, IpcServer};
 use crate::wasapi::{
     DeviceProfile, can_support_sample_rate, enumerate_endpoints, probe_capture_device,
@@ -106,6 +107,15 @@ impl DriverState {
 
     fn set_error(&mut self, msg: impl Into<String>) {
         self.last_error = msg.into();
+    }
+
+    fn watched_endpoints(&self) -> WatchedEndpoints {
+        WatchedEndpoints {
+            config_output_id: self.config.output_device_id.clone(),
+            config_input_id: self.config.input_device_id.clone(),
+            active_output_id: self.render_profile.as_ref().map(|p| p.device_id.clone()),
+            active_input_id: self.capture_profile.as_ref().map(|p| p.device_id.clone()),
+        }
     }
 }
 
@@ -223,6 +233,7 @@ fn launch_or_focus_control_panel() -> Result<(), String> {
 struct DriverIpcHandler {
     state: Arc<Mutex<DriverState>>,
     telemetry: Arc<SharedTelemetry>,
+    hotplug: Arc<Mutex<Option<HotplugWatcher>>>,
     host_name: Option<String>,
     config_save_path: PathBuf,
 }
@@ -334,24 +345,20 @@ impl IpcHandler for DriverIpcHandler {
             }
         }
 
+        // Update hot-plug watcher endpoints outside `state` lock.
+        if let Ok(state) = self.state.lock() {
+            let watched = state.watched_endpoints();
+            drop(state);
+            if let Ok(hp) = self.hotplug.lock()
+                && let Some(watcher) = hp.as_ref()
+            {
+                watcher.update_endpoints(watched);
+            }
+        }
+
         // Request an ASIO reset from the host DAW OUTSIDE the mutex so it can safely re-init us.
         if let Some(msg_cb) = asio_message_cb {
-            unsafe {
-                let supported = msg_cb(
-                    K_ASIO_SELECTOR_SUPPORTED,
-                    K_ASIO_RESET_REQUEST,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-                if supported == 1 {
-                    let _ = msg_cb(
-                        K_ASIO_RESET_REQUEST,
-                        0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    );
-                }
-            }
+            send_host_reset_request(msg_cb);
         }
 
         Ok(())
@@ -373,6 +380,7 @@ pub struct FerricAsioDriver {
     telemetry: Arc<SharedTelemetry>,
     state: Arc<Mutex<DriverState>>,
     ipc_server: Mutex<Option<IpcServer>>,
+    hotplug: Arc<Mutex<Option<HotplugWatcher>>>,
 }
 
 impl Drop for FerricAsioDriver {
@@ -382,6 +390,12 @@ impl Drop for FerricAsioDriver {
             && let Some(mut srv) = guard.take()
         {
             srv.stop();
+        }
+        // Stop hot-plug watcher next so no debounced `kAsioResetRequest` can fire during teardown.
+        if let Ok(mut guard) = self.hotplug.lock()
+            && let Some(mut watcher) = guard.take()
+        {
+            watcher.stop();
         }
         // Always stop and join audio threads before channel buffers are dropped.
         let engine = self
@@ -431,6 +445,7 @@ impl FerricAsioDriver {
             telemetry: Arc::new(SharedTelemetry::default()),
             state: Arc::new(Mutex::new(DriverState::new())),
             ipc_server: Mutex::new(None),
+            hotplug: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -444,12 +459,42 @@ impl FerricAsioDriver {
         let handler = Arc::new(DriverIpcHandler {
             state: Arc::clone(&self.state),
             telemetry: Arc::clone(&self.telemetry),
+            hotplug: Arc::clone(&self.hotplug),
             host_name: current_host_process_name(),
             config_save_path: config_path(),
         });
         if let Ok(server) = IpcServer::start(handler) {
             *guard = Some(server);
         }
+    }
+
+    fn ensure_hotplug_started(&self, watched: WatchedEndpoints, msg_cb: Option<crate::hotplug::AsioMessageFn>) {
+        let Ok(mut guard) = self.hotplug.lock() else {
+            return;
+        };
+        if let Some(watcher) = guard.as_ref() {
+            watcher.update_endpoints(watched);
+            watcher.set_asio_message_cb(msg_cb);
+            return;
+        }
+        if let Ok(watcher) = HotplugWatcher::start(watched, msg_cb) {
+            *guard = Some(watcher);
+        }
+    }
+
+    fn set_hotplug_callback(&self, msg_cb: Option<crate::hotplug::AsioMessageFn>) {
+        if let Ok(guard) = self.hotplug.lock()
+            && let Some(watcher) = guard.as_ref()
+        {
+            watcher.set_asio_message_cb(msg_cb);
+        }
+    }
+
+    fn hotplug_reset_trigger(&self) -> Option<ResetTrigger> {
+        self.hotplug
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(HotplugWatcher::reset_trigger))
     }
 
     #[inline]
@@ -591,7 +636,10 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
         }
 
         state.initialized = true;
+        let watched = state.watched_endpoints();
+        let msg_cb = state.callbacks.and_then(|c| c.asio_message);
         drop(state);
+        driver.ensure_hotplug_started(watched, msg_cb);
         driver.ensure_ipc_server_started();
         ASIO_TRUE
     })
@@ -692,6 +740,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
                 bindings,
                 callbacks,
                 telemetry: Arc::clone(&driver.telemetry),
+                reset_trigger: driver.hotplug_reset_trigger(),
             }
         };
 
@@ -1056,7 +1105,9 @@ unsafe extern "system" fn asio_create_buffers(
 
         state.channels.clear();
         state.buffer_size = buffer_size;
-        state.callbacks = Some(unsafe { callbacks.read_unaligned() });
+        let parsed_callbacks = unsafe { callbacks.read_unaligned() };
+        let msg_cb = parsed_callbacks.asio_message;
+        state.callbacks = Some(parsed_callbacks);
 
         if let Some(profile) = &state.render_profile {
             driver.telemetry.output_latency_frames.store(
@@ -1097,6 +1148,8 @@ unsafe extern "system" fn asio_create_buffers(
             });
         }
 
+        drop(state);
+        driver.set_hotplug_callback(msg_cb);
         ASE_OK
     })
 }
@@ -1114,6 +1167,8 @@ unsafe extern "system" fn asio_dispose_buffers(this: *mut c_void) -> AsioError {
         };
         state.channels.clear();
         state.callbacks = None;
+        drop(state);
+        driver.set_hotplug_callback(None);
         ASE_OK
     })
 }
@@ -1153,7 +1208,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::asio_abi::ASIOST_FLOAT32_LSB;
+    use crate::asio_abi::{ASIOST_FLOAT32_LSB, K_ASIO_RESET_REQUEST, K_ASIO_SELECTOR_SUPPORTED};
     use crate::com::{IID_ICLASS_FACTORY, IClassFactoryVtbl, dll_can_unload_now, dll_get_class_object};
 
     static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1370,6 +1425,7 @@ mod tests {
         let handler = DriverIpcHandler {
             state: Arc::new(Mutex::new(state)),
             telemetry: Arc::new(SharedTelemetry::default()),
+            hotplug: Arc::new(Mutex::new(None)),
             host_name: Some("UnitTestHost.exe".to_string()),
             config_save_path: temp_cfg.clone(),
         };

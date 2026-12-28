@@ -7,6 +7,7 @@ pub mod convert;
 pub mod drift;
 pub mod driver;
 pub mod engine;
+pub mod hotplug;
 pub mod ipc_server;
 pub mod registry;
 pub mod wasapi;

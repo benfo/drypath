@@ -16,7 +16,9 @@ use std::thread::{self, JoinHandle};
 use ferric_common::{AudioMode, SampleType};
 use rtrb::{Consumer, Producer, RingBuffer};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
@@ -36,6 +38,7 @@ use crate::convert::{
 use crate::drift::{
     CaptureDriftCompensator, recommended_ring_frames, recommended_target_frames,
 };
+use crate::hotplug::ResetTrigger;
 use crate::wasapi::{
     ActiveRenderStream, ComGuard, OwnedHandle, frames_to_hns, open_capture_stream,
     open_render_stream,
@@ -44,6 +47,12 @@ use crate::wasapi::{
 const K_SYSTEM_TIME_VALID: u32 = 1;
 const K_SAMPLE_POSITION_VALID: u32 = 1 << 1;
 const K_SAMPLE_RATE_VALID: u32 = 1 << 2;
+
+#[inline]
+fn is_device_invalidated(err: &windows_core::Error) -> bool {
+    let code = err.code();
+    code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
 
 /// Lock-free atomic telemetry shared between the audio threads, `IASIO` queries, and Milestone 3 IPC.
 #[derive(Default)]
@@ -117,6 +126,7 @@ pub struct EngineStartParams {
     pub bindings: Vec<ChannelBinding>,
     pub callbacks: AsioCallbacks,
     pub telemetry: Arc<SharedTelemetry>,
+    pub reset_trigger: Option<ResetTrigger>,
 }
 
 // `AsioCallbacks` holds host C function pointers which are valid to invoke from the audio thread.
@@ -265,6 +275,7 @@ impl AudioEngine {
             let cap_rate = params.sample_rate;
             let cap_period = params.asio_buffer_frames;
             let cap_sample_type = params.asio_sample_type;
+            let cap_reset_trigger = params.reset_trigger.clone();
 
             let handle = thread::Builder::new()
                 .name("ferric-wasapi-capture".to_string())
@@ -279,6 +290,7 @@ impl AudioEngine {
                             cap_sample_type,
                             producer,
                             cap_telemetry,
+                            cap_reset_trigger,
                             cap_tx,
                         );
                     }));
@@ -411,6 +423,7 @@ fn capture_thread_main(
     sample_type: SampleType,
     mut producer: Producer<f32>,
     telemetry: Arc<SharedTelemetry>,
+    reset_trigger: Option<ResetTrigger>,
     startup_tx: mpsc::SyncSender<Result<CaptureStartupInfo, String>>,
 ) {
     let Ok(_com) = ComGuard::new_mta() else {
@@ -448,7 +461,7 @@ fn capture_thread_main(
     let bps = stream.format.bytes_per_sample();
     let handles = [stop_event.raw(), stream.event.raw()];
 
-    loop {
+    'capture_loop: loop {
         let wait = unsafe { WaitForMultipleObjects(&handles, false, 200) };
         if wait == WAIT_OBJECT_0 {
             break;
@@ -462,13 +475,22 @@ fn capture_thread_main(
         loop {
             let packet_len = match unsafe { stream.capture_client.GetNextPacketSize() } {
                 Ok(n) if n > 0 => n,
-                _ => break,
+                Ok(_) => break,
+                Err(e) => {
+                    if is_device_invalidated(&e) {
+                        if let Some(trigger) = &reset_trigger {
+                            trigger.notify();
+                        }
+                        break 'capture_loop;
+                    }
+                    break;
+                }
             };
 
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut frames_read = 0u32;
             let mut flags = 0u32;
-            if unsafe {
+            if let Err(e) = unsafe {
                 stream.capture_client.GetBuffer(
                     &mut data_ptr,
                     &mut frames_read,
@@ -476,9 +498,13 @@ fn capture_thread_main(
                     None,
                     None,
                 )
-            }
-            .is_err()
-            {
+            } {
+                if is_device_invalidated(&e) {
+                    if let Some(trigger) = &reset_trigger {
+                        trigger.notify();
+                    }
+                    break 'capture_loop;
+                }
                 break;
             }
 
@@ -511,7 +537,14 @@ fn capture_thread_main(
             }
             telemetry.set_peak_in(peak);
 
-            let _ = unsafe { stream.capture_client.ReleaseBuffer(frames_read) };
+            if let Err(e) = unsafe { stream.capture_client.ReleaseBuffer(frames_read) }
+                && is_device_invalidated(&e)
+            {
+                if let Some(trigger) = &reset_trigger {
+                    trigger.notify();
+                }
+                break 'capture_loop;
+            }
             let _ = packet_len;
         }
     }
@@ -839,6 +872,7 @@ fn render_thread_main(
 
         // --- ACTIVE WASAPI STREAMING ---
         let mut release_for_idle = false;
+        let mut device_invalidated = false;
         if let Some(stream) = stream_opt.as_ref() {
             // Exclusive Burst Guard: some Realtek/Intel SST drivers fire dozens of spurious
             // `render_event` bursts at startup to stuff a hidden ~100ms kernel FIFO. Pacing
@@ -883,56 +917,74 @@ fn render_thread_main(
                 AudioMode::Shared => {
                     let padding = match unsafe { stream.audio_client.GetCurrentPadding() } {
                         Ok(p) => p as usize,
-                        Err(_) => {
-                            params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        Err(e) => {
+                            if is_device_invalidated(&e) {
+                                device_invalidated = true;
+                            } else {
+                                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                            }
+                            0
                         }
                     };
-                    // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring.
-                    let target_max_padding = (stream.period_frames as usize * 2)
-                        .min(stream.buffer_frames as usize);
-                    let mut avail = target_max_padding.saturating_sub(padding);
-                    while avail >= asio_frames {
-                        let ts_ns = now_ns(qpc_freq);
-                        invoke_host(double_buf_idx, sample_pos, ts_ns);
+                    if !device_invalidated {
+                        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring.
+                        let target_max_padding = (stream.period_frames as usize * 2)
+                            .min(stream.buffer_frames as usize);
+                        let mut avail = target_max_padding.saturating_sub(padding);
+                        while avail >= asio_frames {
+                            let ts_ns = now_ns(qpc_freq);
+                            invoke_host(double_buf_idx, sample_pos, ts_ns);
 
-                        match unsafe { stream.render_client.GetBuffer(asio_frames as u32) } {
-                            Ok(dst) => {
-                                let stats = unsafe {
-                                    planar_asio_to_interleaved_wasapi(
-                                        &out_ptrs[double_buf_idx],
-                                        params.asio_sample_type,
-                                        dst,
-                                        stream.format,
-                                        wasapi_channels,
-                                        asio_frames,
-                                    )
-                                };
-                                if stats.peak > block_stats.peak {
-                                    block_stats.peak = stats.peak;
+                            match unsafe { stream.render_client.GetBuffer(asio_frames as u32) } {
+                                Ok(dst) => {
+                                    let stats = unsafe {
+                                        planar_asio_to_interleaved_wasapi(
+                                            &out_ptrs[double_buf_idx],
+                                            params.asio_sample_type,
+                                            dst,
+                                            stream.format,
+                                            wasapi_channels,
+                                            asio_frames,
+                                        )
+                                    };
+                                    if stats.peak > block_stats.peak {
+                                        block_stats.peak = stats.peak;
+                                    }
+                                    block_stats.is_silent &= stats.is_silent;
+                                    match unsafe {
+                                        stream.render_client.ReleaseBuffer(asio_frames as u32, 0)
+                                    } {
+                                        Ok(()) => {
+                                            written_frames =
+                                                written_frames.saturating_add(asio_frames as u64);
+                                        }
+                                        Err(e) if is_device_invalidated(&e) => {
+                                            device_invalidated = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
-                                block_stats.is_silent &= stats.is_silent;
-                                if unsafe {
-                                    stream.render_client.ReleaseBuffer(asio_frames as u32, 0)
-                                }
-                                .is_ok()
-                                {
-                                    written_frames = written_frames.saturating_add(asio_frames as u64);
+                                Err(e) => {
+                                    if is_device_invalidated(&e) {
+                                        device_invalidated = true;
+                                    } else {
+                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    break;
                                 }
                             }
-                            Err(_) => {
-                                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
+
+                            sample_pos = sample_pos.wrapping_add(asio_frames as u64);
+                            params.telemetry.sample_position.store(sample_pos, Ordering::Release);
+                            params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
+                            double_buf_idx ^= 1;
+                            avail -= asio_frames;
                         }
-
-                        sample_pos = sample_pos.wrapping_add(asio_frames as u64);
-                        params.telemetry.sample_position.store(sample_pos, Ordering::Release);
-                        params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
-                        double_buf_idx ^= 1;
-                        avail -= asio_frames;
+                        params.telemetry.set_peak_out(block_stats.peak);
                     }
-                    params.telemetry.set_peak_out(block_stats.peak);
                 }
                 AudioMode::Exclusive => {
                     let wasapi_frames = stream.buffer_frames as usize;
@@ -952,17 +1004,27 @@ fn render_thread_main(
                                         asio_frames,
                                     )
                                 };
-                                if unsafe {
+                                match unsafe {
                                     stream.render_client.ReleaseBuffer(stream.buffer_frames, 0)
-                                }
-                                .is_ok()
-                                {
-                                    written_frames =
-                                        written_frames.saturating_add(stream.buffer_frames as u64);
+                                } {
+                                    Ok(()) => {
+                                        written_frames = written_frames
+                                            .saturating_add(stream.buffer_frames as u64);
+                                    }
+                                    Err(e) if is_device_invalidated(&e) => {
+                                        device_invalidated = true;
+                                    }
+                                    Err(_) => {
+                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
-                            Err(_) => {
-                                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                            Err(e) => {
+                                if is_device_invalidated(&e) {
+                                    device_invalidated = true;
+                                } else {
+                                    params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
 
@@ -977,8 +1039,7 @@ fn render_thread_main(
                             let ts_ns = now_ns(qpc_freq);
                             invoke_host(double_buf_idx, sample_pos, ts_ns);
                             for frame in 0..asio_frames {
-                                for ch in 0..wasapi_channels {
-                                    let ptr = out_ptrs[double_buf_idx][ch];
+                                for &ptr in out_ptrs[double_buf_idx].iter().take(wasapi_channels) {
                                     let s = if !ptr.is_null() {
                                         unsafe { read_asio_sample(ptr, params.asio_sample_type, frame) }
                                     } else {
@@ -1000,39 +1061,62 @@ fn render_thread_main(
                             double_buf_idx ^= 1;
                         }
 
-                        if let Ok(dst) = unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
-                            let bps = stream.format.bytes_per_sample();
-                            for idx in 0..(wasapi_frames * wasapi_channels) {
-                                let s = excl_fifo.pop();
-                                unsafe {
-                                    write_wasapi_sample(dst.add(idx * bps), stream.format, s);
+                        match unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
+                            Ok(dst) => {
+                                let bps = stream.format.bytes_per_sample();
+                                for idx in 0..(wasapi_frames * wasapi_channels) {
+                                    let s = excl_fifo.pop();
+                                    unsafe {
+                                        write_wasapi_sample(dst.add(idx * bps), stream.format, s);
+                                    }
+                                }
+                                match unsafe {
+                                    stream.render_client.ReleaseBuffer(stream.buffer_frames, 0)
+                                } {
+                                    Ok(()) => {
+                                        written_frames = written_frames
+                                            .saturating_add(stream.buffer_frames as u64);
+                                    }
+                                    Err(e) if is_device_invalidated(&e) => {
+                                        device_invalidated = true;
+                                    }
+                                    Err(_) => {
+                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
-                            if unsafe {
-                                stream.render_client.ReleaseBuffer(stream.buffer_frames, 0)
+                            Err(e) => {
+                                if is_device_invalidated(&e) {
+                                    device_invalidated = true;
+                                } else {
+                                    params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
-                            .is_ok()
-                            {
-                                written_frames =
-                                    written_frames.saturating_add(stream.buffer_frames as u64);
-                            }
-                        } else {
-                            params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
                         }
                         params.telemetry.set_peak_out(block_stats.peak);
                     }
 
                     // Exclusive Auto-Release idle silence tracking
-                    if block_stats.is_silent {
-                        silent_frames = silent_frames.saturating_add(wasapi_frames as u64);
-                        if silent_frames >= idle_threshold_frames {
-                            release_for_idle = true;
+                    if !device_invalidated {
+                        if block_stats.is_silent {
+                            silent_frames = silent_frames.saturating_add(wasapi_frames as u64);
+                            if silent_frames >= idle_threshold_frames {
+                                release_for_idle = true;
+                            }
+                        } else {
+                            silent_frames = 0;
                         }
-                    } else {
-                        silent_frames = 0;
                     }
                 }
             }
+        }
+
+        if device_invalidated {
+            params.telemetry.running.store(false, Ordering::Release);
+            if let Some(trigger) = &params.reset_trigger {
+                trigger.notify();
+            }
+            break;
         }
 
         if release_for_idle {

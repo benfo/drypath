@@ -121,7 +121,7 @@ rasio/
 4. **Milestone 4 — Hardening & Polish (In Progress):**
    - [x] Lock-free `rtrb` ring buffers for split I/O and xrun telemetry reporting.
    - [x] Adaptive drift compensation / resampling for mismatched I/O device clocks (`drift_compensation`).
-   - [ ] `IMMNotificationClient` hot-plug & default-device-change recovery (`kAsioResetRequest`).
+   - [x] `IMMNotificationClient` hot-plug & default-device-change recovery (`kAsioResetRequest`).
    - [x] End-to-end host validation in Melodics (64-bit Windows).
    - [ ] Optional polish: system tray icon, `--tui` mode, and Windows installer script (WiX / Inno Setup).
 

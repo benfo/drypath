@@ -35,13 +35,14 @@ cargo build --release --workspace
   - Verified COM discovery, WASAPI Shared/Exclusive playback, control panel IPC, and telemetry in Melodics.
 - [x] **Adaptive Drift Compensation (`crates/driver/src/drift.rs`)**
   - Critically damped PI fill-level controller + 4-point Cubic Hermite (Catmull-Rom) zero-alloc resampler wired to `config.drift_compensation`, with honest latency reporting and unit-tested ±1000 ppm drift convergence.
+- [x] **Device Hot-Plugging (`crates/driver/src/hotplug.rs`)**
+  - `IMMNotificationClient` COM watcher + debounced background `kAsioResetRequest` dispatcher + `AUDCLNT_E_DEVICE_INVALIDATED` / `AUDCLNT_E_SERVICE_NOT_RUNNING` recovery in render and capture threads.
 
 ---
 
 ## Next Up
 
 ### Milestone 4 — Hardening & Polish
-- [ ] **Device hot-plugging (`IMMNotificationClient`):** Detect endpoint removal / default-device switches in `crates/driver` and notify the host via `kAsioResetRequest` instead of stalling.
 - [ ] **Packaging & Installer:** Add Windows installer script (WiX or Inno Setup) bundling `ferric_audio.dll` + `ferric-panel.exe` + `regsvr32` registration.
 - [ ] **Optional UX extras:**
   - System tray icon (`tray-icon`) for quick Shared/Exclusive switching.
