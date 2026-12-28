@@ -1,0 +1,15 @@
+[package]
+name = "ferric-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ferric_audio"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ferric-common.workspace = true
+rtrb.workspace = true
+windows.workspace = true
+windows-core.workspace = true
