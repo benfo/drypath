@@ -3,14 +3,14 @@
 
 use std::ffi::c_void;
 
-use ferric_common::{AudioMode, DriverConfig, EndpointDirection, EndpointInfo, SampleType};
+use ferric_common::{AudioMode, DriverConfig, EndpointInfo, SampleType};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock,
-    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
+    EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock, IAudioRenderClient,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -578,74 +578,9 @@ pub fn can_support_sample_rate(config: &DriverConfig, device_id: &str, sample_ra
     }
 }
 
-/// Enumerates all active Windows playback and capture endpoints (for Milestone 3 UI/IPC).
+/// Enumerates all active Windows playback and capture endpoints.
 pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
-    let _com = ComGuard::new_mta()?;
-    let enumerator = create_enumerator()?;
-    let mut results = Vec::new();
-
-    for (flow, dir) in [
-        (eRender, EndpointDirection::Output),
-        (eCapture, EndpointDirection::Input),
-    ] {
-        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
-            .ok()
-            .and_then(|d| get_device_id(&d).ok());
-
-        let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) })
-        else {
-            continue;
-        };
-        let count = unsafe { collection.GetCount() }.unwrap_or(0);
-        for idx in 0..count {
-            let Ok(device) = (unsafe { collection.Item(idx) }) else {
-                continue;
-            };
-            let Ok(id) = get_device_id(&device) else {
-                continue;
-            };
-            let name = get_device_friendly_name(&device);
-            let is_default = default_id.as_deref() == Some(id.as_str());
-
-            let (channels, min_p, def_p, max_p) = activate_audio_client(&device)
-                .ok()
-                .and_then(|client| {
-                    let mix_raw = unsafe { client.GetMixFormat() }.ok()?;
-                    let _g = CoTaskMemBox(mix_raw);
-                    let (_, ch, _) = parse_wave_format(mix_raw).ok()?;
-                    let ac3_periods = client.cast::<IAudioClient3>().ok().and_then(|ac3| {
-                        let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
-                        unsafe {
-                            ac3.GetSharedModeEnginePeriod(
-                                mix_raw,
-                                &mut def_f,
-                                &mut fund_f,
-                                &mut min_f,
-                                &mut max_f,
-                            )
-                            .ok()?;
-                        }
-                        Some((Some(min_f), Some(def_f), Some(max_f)))
-                    });
-                    let (min_p, def_p, max_p) = ac3_periods.unwrap_or((None, None, None));
-                    Some((ch, min_p, def_p, max_p))
-                })
-                .unwrap_or((2, None, None, None));
-
-            results.push(EndpointInfo {
-                id,
-                name,
-                direction: dir,
-                is_default,
-                channels,
-                min_period_frames: min_p,
-                default_period_frames: def_p,
-                max_period_frames: max_p,
-            });
-        }
-    }
-
-    Ok(results)
+    ferric_common::enumerate_endpoints()
 }
 
 fn initialize_client_common(
