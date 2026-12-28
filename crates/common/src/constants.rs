@@ -27,5 +27,8 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Standalone control panel binary name.
 pub const PANEL_EXE_NAME: &str = "ferric-panel.exe";
 
+/// Exact window title of the standalone control panel (used by `IASIO::controlPanel` to focus an existing window).
+pub const PANEL_WINDOW_TITLE: &str = "Ferric Audio Control Panel";
+
 /// Supported sample rates advertised by the driver.
 pub const SUPPORTED_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
