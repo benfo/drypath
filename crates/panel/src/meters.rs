@@ -4,6 +4,8 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use crate::theme;
+
 const MIN_DBFS: f32 = -60.0;
 const PEAK_HOLD_SECS: f32 = 1.2;
 const LEVEL_FALL_DB_PER_SEC: f32 = 36.0;
@@ -46,7 +48,10 @@ impl MeterState {
     /// Updates meter ballistics with a fresh linear peak sample.
     pub fn update(&mut self, linear_peak: f32) {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last_update).as_secs_f32().min(0.25);
+        let dt = now
+            .saturating_duration_since(self.last_update)
+            .as_secs_f32()
+            .min(0.25);
         self.last_update = now;
 
         let target_db = linear_to_dbfs(linear_peak);
@@ -80,25 +85,24 @@ impl MeterState {
 
 /// Draws a crisp horizontal dBFS meter with green/amber/red zones and peak-hold marker.
 pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabled: bool) {
+    let p = theme::palette(ui);
     ui.horizontal(|ui| {
-        ui.add_sized([34.0, 16.0], egui::Label::new(egui::RichText::new(label).strong()));
+        let label_color = if enabled { p.fg_secondary } else { p.fg_muted };
+        ui.add_sized(
+            [32.0, 16.0],
+            egui::Label::new(egui::RichText::new(label).strong().color(label_color)),
+        );
 
-        let desired_width = (ui.available_width() - 62.0).max(120.0);
-        let (rect, _resp) =
-            ui.allocate_exact_size(egui::vec2(desired_width, 14.0), egui::Sense::hover());
+        let desired_width = (ui.available_width() - 66.0).max(120.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(desired_width, 11.0), egui::Sense::hover());
 
         let painter = ui.painter_at(rect);
-        let rounding = egui::CornerRadius::same(3);
-
-        // Background track
-        let bg = if enabled {
-            egui::Color32::from_rgb(26, 28, 34)
-        } else {
-            egui::Color32::from_rgb(32, 33, 38)
-        };
-        painter.rect_filled(rect, rounding, bg);
+        let rounding = egui::CornerRadius::same(2);
+        painter.rect_filled(rect, rounding, p.bg_track);
 
         if enabled {
+            let inner = rect.shrink(1.0);
             let norm = dbfs_to_norm(state.display_db());
             let yellow_start = dbfs_to_norm(-12.0);
             let red_start = dbfs_to_norm(-3.0);
@@ -106,63 +110,67 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
             let green_end = norm.min(yellow_start);
             if green_end > 0.0 {
                 let r = egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(rect.min.x + rect.width() * green_end, rect.max.y),
+                    inner.min,
+                    egui::pos2(inner.min.x + inner.width() * green_end, inner.max.y),
                 );
-                painter.rect_filled(r, rounding, egui::Color32::from_rgb(56, 196, 108));
+                painter.rect_filled(r, 1, p.success);
             }
 
             if norm > yellow_start {
                 let yellow_end = norm.min(red_start);
                 let r = egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + rect.width() * yellow_start, rect.min.y),
-                    egui::pos2(rect.min.x + rect.width() * yellow_end, rect.max.y),
+                    egui::pos2(inner.min.x + inner.width() * yellow_start, inner.min.y),
+                    egui::pos2(inner.min.x + inner.width() * yellow_end, inner.max.y),
                 );
-                painter.rect_filled(r, 0, egui::Color32::from_rgb(235, 190, 50));
+                painter.rect_filled(r, 0, p.warning);
             }
 
             if norm > red_start {
                 let r = egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + rect.width() * red_start, rect.min.y),
-                    egui::pos2(rect.min.x + rect.width() * norm, rect.max.y),
+                    egui::pos2(inner.min.x + inner.width() * red_start, inner.min.y),
+                    egui::pos2(inner.min.x + inner.width() * norm, inner.max.y),
                 );
-                painter.rect_filled(r, 0, egui::Color32::from_rgb(235, 72, 72));
+                painter.rect_filled(r, 0, p.error);
             }
 
-            // Peak-hold tick mark
             let hold_norm = dbfs_to_norm(state.hold_db());
             if hold_norm > 0.01 {
-                let x = rect.min.x + rect.width() * hold_norm;
-                let hold_color = if state.hold_db() > -1.0 {
-                    egui::Color32::from_rgb(255, 95, 95)
+                let x = (inner.min.x + inner.width() * hold_norm)
+                    .clamp(inner.min.x + 1.0, inner.max.x - 1.0);
+                let hold_color = if state.hold_db() >= -1.0 {
+                    p.error
                 } else {
-                    egui::Color32::from_rgb(235, 240, 248)
+                    p.fg_primary
                 };
                 painter.line_segment(
-                    [egui::pos2(x, rect.min.y + 1.0), egui::pos2(x, rect.max.y - 1.0)],
+                    [egui::pos2(x, inner.min.y), egui::pos2(x, inner.max.y)],
                     egui::Stroke::new(2.0, hold_color),
                 );
             }
         }
 
-        // Subtle border
         painter.rect_stroke(
             rect,
             rounding,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 58, 68)),
+            egui::Stroke::new(1.0, p.border),
             egui::StrokeKind::Inside,
         );
 
-        let db_text = if !enabled {
-            "off".to_string()
+        let (db_text, db_color) = if !enabled {
+            ("off".to_string(), p.fg_muted)
         } else if state.display_db() <= MIN_DBFS + 0.1 {
-            "-inf dB".to_string()
+            ("-inf dB".to_string(), p.fg_muted)
         } else {
-            format!("{:.1} dB", state.display_db())
+            (format!("{:.1} dB", state.display_db()), p.fg_secondary)
         };
         ui.add_sized(
-            [54.0, 16.0],
-            egui::Label::new(egui::RichText::new(db_text).monospace().small()),
+            [56.0, 16.0],
+            egui::Label::new(
+                egui::RichText::new(db_text)
+                    .monospace()
+                    .small()
+                    .color(db_color),
+            ),
         );
     });
 }
