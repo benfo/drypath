@@ -37,12 +37,13 @@ Build a modern, low-latency, hardware-agnostic **universal Windows ASIO driver**
 ## 3. Cargo Workspace Architecture
 
 ```text
-my-asio-rs/
-├── Cargo.toml            # Workspace root
+rasio/
+├── Cargo.toml            # Workspace root (edition 2024, resolver 3)
 ├── crates/
-│   ├── common/           # Shared TOML config, serde types, IPC protocol, device metadata
-│   ├── driver/           # cdylib: IASIO COM DLL + direct WASAPI / IAudioClient3 engine
-│   └── panel/            # bin: Standalone config UI (eframe/egui GUI, optional ratatui --tui)
+│   ├── common/           # Shared TOML config, serde types, IPC client/framing, WASAPI enumeration
+│   ├── driver/           # cdylib: IASIO COM DLL + direct WASAPI / IAudioClient3 engine + IPC server
+│   └── panel/            # bin: Standalone config UI (eframe/egui 0.38, theme.rs, meters.rs, backend.rs)
+├── scripts/              # register.ps1 / unregister.ps1 (auto-elevating regsvr32 helpers)
 └── installer/            # Future: WiX or Inno Setup script + regsvr32 registration
 ```
 
@@ -51,7 +52,7 @@ my-asio-rs/
 ## 4. Component Specifications
 
 ### 4.1 `crates/common` (Shared Library)
-- **Config Schema (`config.toml`):** Stored per-user (e.g., `%USERPROFILE%\.config\my-asio\config.toml` or `%APPDATA%`).
+- **Config Schema (`config.toml`):** Stored per-user at `%APPDATA%\ferric-audio\config.toml` (fallback `%USERPROFILE%\.config\ferric-audio\config.toml`).
   - `mode`: `Shared` (default) | `Exclusive`
   - `input_device_id`: `Option<String>` (Windows endpoint ID; `None` disables input)
   - `output_device_id`: `Option<String>` (default playback endpoint if unset)
@@ -59,11 +60,12 @@ my-asio-rs/
   - `buffer_frames`: `u32` (e.g., `128`; bounded by `IAudioClient3` periods in Shared mode)
   - `sample_type`: `Float32` | `Int24` | `Int16`
   - `drift_compensation`: `bool` (enabled when capture and render devices differ)
-  - `auto_release_exclusive`: `bool` (optional: release Exclusive lock when DAW is idle)
-- **IPC Protocol (Named Pipe: `\\.\pipe\my-asio-driver`):**
-  - Framed JSON or compact binary (`bincode`/`postcard`) messages over length-prefixed pipe writes.
-  - Requests: `GetStatus`, `ListDevices`, `ApplyConfig(Config)`, `SubscribeTelemetry(bool)`
-  - Responses/Events: `Status { active_host, negotiated_mode, actual_period_frames, input_latency_ms, output_latency_ms, xruns }`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio }`, `Ack` / `Error(String)`
+  - `auto_release_exclusive`: `bool` (release Exclusive lock when DAW is idle)
+  - `auto_release_idle_ms`: `u32` (idle grace period before releasing Exclusive mode; `0` = release on stop only)
+- **IPC Protocol (Named Pipe: `\\.\pipe\ferric-audio-driver`):**
+  - Framed length-prefixed JSON messages over overlapped Named Pipe I/O.
+  - Requests: `GetStatus`, `GetConfig`, `ListDevices`, `ApplyConfig(DriverConfig)`, `SubscribeTelemetry(bool)`
+  - Responses/Events: `Status { active_host, streaming, exclusive_released_for_idle, negotiated_mode, sample_rate, actual_period_frames, input_latency_ms, output_latency_ms, xruns }`, `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio }`, `Ack` / `Error(String)`
 
 ### 4.2 `crates/driver` (`cdylib` — Windows ASIO COM DLL)
 - **COM Exports & Registry:**
@@ -85,16 +87,16 @@ my-asio-rs/
 - **IPC Listener:** Run the Named Pipe server on a dedicated background thread (non-audio priority) so UI requests never contend with the audio callback.
 
 ### 4.3 `crates/panel` (`bin` — Standalone Control Panel)
-- **Recommended Frontend:**
-  - **GUI:** `eframe` / `egui` (pure Rust, small binary, instant launch, zero WebView2 dependency, easy peak meters and latency charts).
-  - **Optional TUI mode:** `--tui` flag using `ratatui` + `crossterm` sharing the exact same `common` IPC client and config model.
-  - **System Tray (optional):** `tray-icon` crate for quick Shared/Exclusive switching and opening the panel.
+- **Frontend & Styling (`eframe` / `egui` `0.38`):**
+  - Pure Rust standalone GUI (`ferric-panel.exe`), small binary, instant launch, zero WebView2 dependency.
+  - Lightweight local theme layer (`crates/panel/src/theme.rs`) with neutral Light and Dark desktop palettes automatically following the Windows system theme, tight desktop radii/density, scrollable content area, and a pinned bottom footer so Save/Reset actions remain visible.
+  - Optional future additions: `--tui` flag (`ratatui` + `crossterm`) and system tray (`tray-icon`).
 - **Core UI Controls:**
-  - Mode toggle (`WASAPI Shared [IAudioClient3]` vs. `WASAPI Exclusive`).
-  - Input/Output device dropdowns (live-refreshed via IPC).
-  - Sample rate & buffer size selector showing **actual negotiated period frames** vs. requested size.
-  - Live telemetry bar: measured input/output/round-trip latency (ms), xrun (dropout) counter, and peak level meters.
-  - Toggle for `Auto-release Exclusive mode when idle`.
+  - Segmented mode toggle (`Shared (IAudioClient3)` vs. `Exclusive (Bit-Perfect)`).
+  - Input/Output device dropdowns (live-refreshed via IPC or local WASAPI enumeration when offline).
+  - Sample rate, buffer size, and sample format selectors showing **actual negotiated period frames** vs. requested size (or shared-mode frame bounds when offline).
+  - Live telemetry section: mode, measured input/output/round-trip latency (ms), xrun counter, and ballistic dBFS peak level meters (`meters.rs`).
+  - Toggles for `Drift Compensation` and `Exclusive Auto-Release` (with configurable idle release timeout in ms).
 
 ---
 
@@ -107,18 +109,21 @@ my-asio-rs/
 
 ## 6. Phased Implementation Roadmap
 
-1. **Milestone 1 — Skeleton & COM Discovery:**
-   - Set up the 3-crate Cargo workspace (`common`, `driver`, `panel`).
-   - Implement COM DLL exports, `regsvr32` registration, and a minimal `IASIO` vtable stub (panic-guarded) that shows up in a DAW's ASIO device list.
-2. **Milestone 2 — Direct WASAPI Audio Engine:**
-   - Implement output-only WASAPI Shared (`IAudioClient3`) playback and `bufferSwitch` callbacks with MMCSS priority.
-   - Add Exclusive Mode fallback, honest `getLatencies()` calculation, and capture (input) support.
-3. **Milestone 3 — IPC & Control Panel UI:**
-   - Implement the Named Pipe server in `driver` and client in `common`.
-   - Build the standalone `panel` app (`egui` GUI and/or `ratatui` TUI) and wire `IASIO::controlPanel()` to launch/focus it.
-4. **Milestone 4 — Hardening & Polish:**
-   - Add lock-free ring buffers + adaptive drift compensation for mismatched I/O devices.
-   - Add `IMMNotificationClient` hot-plug recovery, xrun telemetry, optional tray icon, and a Windows installer script.
+1. **Milestone 1 — Skeleton & COM Discovery (Complete):**
+   - [x] Set up the 3-crate Cargo workspace (`common`, `driver`, `panel`).
+   - [x] Implement COM DLL exports, auto-elevating `regsvr32` scripts (`scripts/register.ps1`, `scripts/unregister.ps1`), and a panic-guarded `IASIO` vtable.
+2. **Milestone 2 — Direct WASAPI Audio Engine (Complete):**
+   - [x] Implement output-only WASAPI Shared (`IAudioClient3`) playback and `bufferSwitch` callbacks with MMCSS priority.
+   - [x] Add Exclusive Mode fallback, idle auto-release, honest `getLatencies()` calculation, format conversion, and capture (input) support via lock-free `rtrb` ring buffers.
+3. **Milestone 3 — IPC & Control Panel UI (Complete):**
+   - [x] Implement the overlapped Named Pipe server in `driver` and client + endpoint enumeration in `common`.
+   - [x] Build the standalone `ferric-panel.exe` GUI (`eframe`/`egui 0.38`) with background IPC worker, live telemetry & dBFS peak meters, neutral Light/Dark OS-following theme, and `IASIO::controlPanel()` launcher/focus integration.
+4. **Milestone 4 — Hardening & Polish (In Progress):**
+   - [x] Lock-free `rtrb` ring buffers for split I/O and xrun telemetry reporting.
+   - [ ] Adaptive drift compensation / resampling for mismatched I/O device clocks (`drift_compensation`).
+   - [ ] `IMMNotificationClient` hot-plug & default-device-change recovery (`kAsioResetRequest`).
+   - [x] End-to-end host validation in Melodics (64-bit Windows).
+   - [ ] Optional polish: system tray icon, `--tui` mode, and Windows installer script (WiX / Inno Setup).
 
 ---
 
