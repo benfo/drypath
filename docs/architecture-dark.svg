@@ -1,0 +1,213 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" role="img" aria-labelledby="title desc">
+  <title id="title">Ferric Audio Architecture</title>
+  <desc id="desc">Two-process Windows ASIO driver architecture separating the real-time WASAPI audio engine in ferric_audio.dll from the out-of-process ferric-panel.exe control panel.</desc>
+
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+      .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace; }
+    </style>
+
+    <filter id="card-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+
+    <marker id="arrow-green-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38c476"/>
+    </marker>
+    <marker id="arrow-green-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#38c476"/>
+    </marker>
+
+    <marker id="arrow-blue-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4c9aff"/>
+    </marker>
+    <marker id="arrow-blue-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#4c9aff"/>
+    </marker>
+
+    <marker id="arrow-muted-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#82828e"/>
+    </marker>
+    <marker id="arrow-muted-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#82828e"/>
+    </marker>
+
+    <marker id="arrow-amber-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e6ac3c"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="959" height="469" rx="14" fill="#18181b" stroke="#2c2c33"/>
+
+  <!-- Header -->
+  <text x="28" y="33" class="sans" font-size="16" font-weight="700" fill="#f2f2f5">Ferric Audio Architecture</text>
+  <text x="28" y="50" class="sans" font-size="11.5" fill="#82828e">Direct-to-WASAPI Windows ASIO driver with out-of-process UI</text>
+
+  <!-- Legend -->
+  <g transform="translate(566, 33)">
+    <line x1="0" y1="0" x2="18" y2="0" stroke="#38c476" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="24" y="4" class="sans" font-size="11" fill="#b6b6c0">Real-Time Audio</text>
+
+    <line x1="126" y1="0" x2="144" y2="0" stroke="#4c9aff" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="150" y="4" class="sans" font-size="11" fill="#b6b6c0">Named Pipe IPC</text>
+
+    <line x1="252" y1="0" x2="270" y2="0" stroke="#82828e" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>
+    <text x="276" y="4" class="sans" font-size="11" fill="#b6b6c0">Control / Config</text>
+  </g>
+
+  <!-- Host Process Zone -->
+  <rect x="24" y="68" width="636" height="192" rx="14" fill="#1d1d22" stroke="#2f2f38"/>
+  <text x="40" y="89" class="sans" font-size="10" font-weight="700" letter-spacing="0.9" fill="#82828e">64-BIT AUDIO HOST PROCESS</text>
+
+  <!-- RT Badge -->
+  <rect x="448" y="75" width="196" height="21" rx="10.5" fill="#172b22" stroke="#25543c"/>
+  <circle cx="461" cy="85.5" r="3.2" fill="#38c476"/>
+  <text x="470" y="89" class="sans" font-size="10" font-weight="600" fill="#5fd995">MMCSS Pro Audio · Zero-Alloc</text>
+
+  <!-- ASIO Host Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="40" y="112" width="140" height="124" rx="12" fill="#232329" stroke="#383842"/>
+  </g>
+  <rect x="54" y="126" width="28" height="28" rx="8" fill="#192e24" stroke="#285940"/>
+  <path d="M 60 140 L 63 140 L 65.5 133 L 68.5 147 L 71.5 136 L 73.5 140 L 76 140" fill="none" stroke="#38c476" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="54" y="176" class="sans" font-size="13.5" font-weight="700" fill="#f2f2f5">ASIO Host</text>
+  <text x="54" y="194" class="sans" font-size="10.5" fill="#b6b6c0">Ableton · FL · Reaper</text>
+  <rect x="54" y="206" width="84" height="19" rx="9.5" fill="#2c2c34"/>
+  <text x="96" y="218.5" text-anchor="middle" class="mono" font-size="9.5" fill="#9c9ca8">64-bit x86_64</text>
+
+  <!-- Host <-> DLL Connection -->
+  <line x1="186" y1="174" x2="250" y2="174" stroke="#38c476" stroke-width="2" marker-start="url(#arrow-green-start)" marker-end="url(#arrow-green-end)"/>
+  <text x="218" y="162" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#5fd995">IASIO</text>
+  <text x="218" y="190" text-anchor="middle" class="mono" font-size="9" fill="#82828e">bufferSwitch</text>
+
+  <!-- ferric_audio.dll Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="256" y="104" width="388" height="142" rx="12" fill="#232329" stroke="#3f4b5c"/>
+  </g>
+  <text x="272" y="125" class="mono" font-size="13" font-weight="700" fill="#f2f2f5">ferric_audio.dll</text>
+  <text x="628" y="125" text-anchor="end" class="mono" font-size="10" fill="#82828e">COM InprocServer32</text>
+  <line x1="272" y1="135" x2="628" y2="135" stroke="#31313a"/>
+
+  <!-- Pipeline Pills inside ferric_audio.dll -->
+  <rect x="272" y="146" width="100" height="46" rx="8" fill="#2a2a32" stroke="#3a3a45"/>
+  <text x="322" y="165" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#f2f2f5">IASIO Vtable</text>
+  <text x="322" y="181" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">panic-guarded</text>
+
+  <line x1="376" y1="169" x2="390" y2="169" stroke="#38c476" stroke-width="1.5" marker-start="url(#arrow-green-start)" marker-end="url(#arrow-green-end)"/>
+
+  <rect x="394" y="146" width="112" height="46" rx="8" fill="#2a2a32" stroke="#3a3a45"/>
+  <text x="450" y="165" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#f2f2f5">rtrb + Drift</text>
+  <text x="450" y="181" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">Cubic Hermite</text>
+
+  <line x1="510" y1="169" x2="524" y2="169" stroke="#38c476" stroke-width="1.5" marker-start="url(#arrow-green-start)" marker-end="url(#arrow-green-end)"/>
+
+  <rect x="528" y="146" width="100" height="46" rx="8" fill="#1b2a24" stroke="#2d5b44"/>
+  <text x="578" y="165" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#f2f2f5">WASAPI Engine</text>
+  <text x="578" y="181" text-anchor="middle" class="mono" font-size="9.5" fill="#7cd8a6">F32 · I24 · I16</text>
+
+  <!-- Background Services Chips -->
+  <rect x="272" y="204" width="170" height="27" rx="7" fill="#1b2434" stroke="#2c4166"/>
+  <circle cx="285" cy="217.5" r="3.2" fill="#4c9aff"/>
+  <text x="295" y="221" class="sans" font-size="10.5" font-weight="500" fill="#d0e2ff">Named Pipe IPC Server</text>
+
+  <rect x="452" y="204" width="176" height="27" rx="7" fill="#2b2419" stroke="#544225"/>
+  <circle cx="465" cy="217.5" r="3.2" fill="#e6ac3c"/>
+  <text x="475" y="221" class="sans" font-size="10.5" font-weight="500" fill="#f2d69b">Hot-Plug (Reset Watcher)</text>
+
+  <!-- Windows Audio (WASAPI) Zone -->
+  <rect x="716" y="68" width="220" height="192" rx="14" fill="#1d1d22" stroke="#2f2f38"/>
+  <text x="732" y="89" class="sans" font-size="10" font-weight="700" letter-spacing="0.9" fill="#82828e">WINDOWS AUDIO (WASAPI)</text>
+
+  <!-- Capture / Loopback Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="730" y="104" width="192" height="66" rx="10" fill="#232329" stroke="#383842"/>
+  </g>
+  <rect x="730" y="116" width="3.5" height="42" rx="1.75" fill="#38c476"/>
+  <text x="745" y="126" class="sans" font-size="12" font-weight="600" fill="#f2f2f5">Capture / Loopback</text>
+  <text x="745" y="143" class="sans" font-size="10.5" fill="#b6b6c0">Mic / Line Input or</text>
+  <text x="745" y="158" class="sans" font-size="10.5" fill="#82828e">Desktop Audio Loopback</text>
+
+  <!-- Playback Output Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="730" y="180" width="192" height="66" rx="10" fill="#232329" stroke="#383842"/>
+  </g>
+  <rect x="730" y="192" width="3.5" height="42" rx="1.75" fill="#38c476"/>
+  <text x="745" y="202" class="sans" font-size="12" font-weight="600" fill="#f2f2f5">Playback Output</text>
+  <text x="745" y="219" class="sans" font-size="10.5" fill="#b6b6c0">Shared (IAudioClient3)</text>
+  <text x="745" y="234" class="sans" font-size="10.5" fill="#82828e">or Bit-Perfect Exclusive</text>
+
+  <!-- Smooth S-Curve Audio Arrows (DLL <-> WASAPI) -->
+  <path d="M 728 137 C 690 137, 686 158, 650 158" fill="none" stroke="#38c476" stroke-width="2" marker-end="url(#arrow-green-end)"/>
+  <text x="688" y="131" text-anchor="middle" class="sans" font-size="10" font-weight="600" fill="#5fd995">capture</text>
+
+  <path d="M 646 182 C 686 182, 690 213, 724 213" fill="none" stroke="#38c476" stroke-width="2" marker-end="url(#arrow-green-end)"/>
+  <text x="688" y="226" text-anchor="middle" class="sans" font-size="10" font-weight="600" fill="#5fd995">render</text>
+
+  <!-- Process Boundary Divider -->
+  <line x1="24" y1="285" x2="936" y2="285" stroke="#34343f" stroke-width="1.2" stroke-dasharray="5 5"/>
+  <rect x="668" y="275" width="124" height="20" rx="10" fill="#18181b" stroke="#34343f"/>
+  <text x="730" y="288.5" text-anchor="middle" class="sans" font-size="9" font-weight="700" letter-spacing="0.8" fill="#82828e">PROCESS BOUNDARY</text>
+
+  <!-- config.toml Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="24" y="320" width="200" height="122" rx="12" fill="#232329" stroke="#383842"/>
+  </g>
+  <rect x="38" y="334" width="24" height="24" rx="6" fill="#2c2c34"/>
+  <path d="M 45 341 L 52 341 L 55 344 L 55 352 L 45 352 Z" fill="none" stroke="#b6b6c0" stroke-width="1.4" stroke-linejoin="round"/>
+  <text x="70" y="350" class="mono" font-size="12.5" font-weight="700" fill="#f2f2f5">config.toml</text>
+  <text x="38" y="373" class="mono" font-size="9.5" fill="#82828e">%APPDATA%\ferric-audio</text>
+  <rect x="38" y="384" width="172" height="21" rx="6" fill="#2a2a32"/>
+  <text x="48" y="398" class="sans" font-size="10" fill="#b6b6c0">Global Defaults</text>
+  <rect x="38" y="410" width="172" height="21" rx="6" fill="#2a2a32"/>
+  <text x="48" y="424" class="sans" font-size="10" fill="#b6b6c0">Per-Host Profiles (App.exe)</text>
+
+  <!-- ferric-panel.exe Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="286" y="312" width="388" height="136" rx="12" fill="#232329" stroke="#354b6e"/>
+  </g>
+  <text x="302" y="333" class="mono" font-size="13" font-weight="700" fill="#f2f2f5">ferric-panel.exe</text>
+  <text x="658" y="333" text-anchor="end" class="sans" font-size="10.5" fill="#82828e">Standalone eframe / egui UI</text>
+  <line x1="302" y1="343" x2="658" y2="343" stroke="#31313a"/>
+
+  <!-- Audio Tab -->
+  <rect x="300" y="354" width="174" height="80" rx="8" fill="#2a2a32" stroke="#383845"/>
+  <text x="313" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Audio Tab</text>
+  <text x="313" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Mode · Devices · Buffer</text>
+  <text x="313" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Host Profiles · Advisor</text>
+  <text x="313" y="422" class="sans" font-size="10" fill="#82828e">Engine Tuning</text>
+
+  <!-- Diagnostics Tab -->
+  <rect x="486" y="354" width="174" height="80" rx="8" fill="#2a2a32" stroke="#383845"/>
+  <text x="499" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Diagnostics Tab</text>
+  <text x="499" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Latency Breakdown</text>
+  <text x="499" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Clock Drift · Ring · Xruns</text>
+  <text x="499" y="422" class="sans" font-size="10" font-weight="600" fill="#e6ac3c">440 Hz Test Tone</text>
+
+  <!-- Cross-Boundary Connections -->
+  <!-- Named Pipe IPC -->
+  <line x1="356" y1="250" x2="356" y2="306" stroke="#4c9aff" stroke-width="2" marker-start="url(#arrow-blue-start)" marker-end="url(#arrow-blue-end)"/>
+  <rect x="364" y="262" width="124" height="32" rx="4" fill="#18181b"/>
+  <text x="368" y="275" class="sans" font-size="10.5" font-weight="700" fill="#63a4ff">Named Pipe IPC</text>
+  <text x="368" y="289" class="sans" font-size="9.5" fill="#82828e">status · config · telemetry</text>
+
+  <!-- controlPanel() & Handoff -->
+  <line x1="538" y1="250" x2="538" y2="306" stroke="#82828e" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#arrow-muted-start)" marker-end="url(#arrow-muted-end)"/>
+  <rect x="545" y="262" width="108" height="32" rx="4" fill="#18181b"/>
+  <text x="549" y="275" class="mono" font-size="9.5" fill="#b6b6c0">controlPanel()</text>
+  <text x="549" y="289" class="sans" font-size="9.5" fill="#82828e">launch · tone handoff</text>
+
+  <!-- config.toml <-> ferric-panel.exe -->
+  <line x1="229" y1="382" x2="281" y2="382" stroke="#82828e" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#arrow-muted-start)" marker-end="url(#arrow-muted-end)"/>
+  <text x="255" y="372" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">read / write</text>
+
+  <!-- config.toml -> ferric_audio.dll -->
+  <path d="M 184 318 C 184 276, 230 268, 272 250" fill="none" stroke="#82828e" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-muted-end)"/>
+  <text x="144" y="274" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">load profiles</text>
+
+  <!-- Test Tone -> Playback Output -->
+  <path d="M 676 416 C 792 416, 842 374, 842 252" fill="none" stroke="#e6ac3c" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-amber-end)"/>
+  <text x="748" y="346" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#e6ac3c">Direct WASAPI Test Tone</text>
+  <text x="748" y="361" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">host idle · Win32 stop/release</text>
+</svg>
