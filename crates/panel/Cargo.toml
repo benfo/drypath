@@ -1,0 +1,13 @@
+[package]
+name = "ferric-panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferric-panel"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+ferric-common.workspace = true
