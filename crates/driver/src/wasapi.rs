@@ -1,24 +1,22 @@
 //! Direct Windows WASAPI integration (`IMMDeviceEnumerator`, `IAudioClient3`, `IAudioClient`,
 //! `IAudioRenderClient`, `IAudioCaptureClient`) with no intermediary audio libraries.
 
-use std::ffi::c_void;
-
+use ferric_common::win_com::{
+    CoTaskMemBox, create_device_enumerator, get_device_friendly_name, get_device_id,
+};
+pub use ferric_common::win_com::ComGuard;
 use ferric_common::{AudioMode, DriverConfig, EndpointInfo, SampleType};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock, IAudioRenderClient,
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
+    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, EDataFlow, IAudioCaptureClient, IAudioClient,
+    IAudioClient3, IAudioClock, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::CreateEventW;
-use windows_core::{GUID, HRESULT, Interface, PCWSTR, PWSTR};
+use windows_core::{GUID, Interface, PCWSTR};
 
 use crate::convert::WasapiSampleFormat;
 
@@ -40,55 +38,18 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_values(
     [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
 );
 
-const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106_u32 as i32);
-const AUDCLNT_E_DEVICE_INVALIDATED_HR: HRESULT = HRESULT(0x8889_0004_u32 as i32);
-const AUDCLNT_E_DEVICE_IN_USE_HR: HRESULT = HRESULT(0x8889_000A_u32 as i32);
-const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED_HR: HRESULT = HRESULT(0x8889_000E_u32 as i32);
-const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR: HRESULT = HRESULT(0x8889_0019_u32 as i32);
-
 fn format_wasapi_error(context: &str, err: &windows_core::Error) -> String {
     let code = err.code();
-    let detail = if code == AUDCLNT_E_DEVICE_IN_USE_HR {
+    let detail = if code == AUDCLNT_E_DEVICE_IN_USE {
         "Audio device is in use by another application (AUDCLNT_E_DEVICE_IN_USE)"
-    } else if code == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED_HR {
+    } else if code == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
         "Exclusive mode is disabled for this audio device in Windows Sound Settings (AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED)"
-    } else if code == AUDCLNT_E_DEVICE_INVALIDATED_HR {
+    } else if code == AUDCLNT_E_DEVICE_INVALIDATED {
         "Audio device was disconnected or invalidated (AUDCLNT_E_DEVICE_INVALIDATED)"
     } else {
         return format!("{context}: {err}");
     };
     format!("{context}: {detail}")
-}
-
-/// RAII guard for COM initialization that safely handles threads already initialized in STA.
-pub struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    pub fn new_mta() -> Result<Self, String> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self {
-                should_uninit: true,
-            })
-        } else if hr == RPC_E_CHANGED_MODE_HR {
-            // Caller thread already initialized COM (typically STA in DAW/host threads).
-            Ok(Self {
-                should_uninit: false,
-            })
-        } else {
-            Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 /// RAII wrapper around a Win32 event `HANDLE`.
@@ -115,18 +76,6 @@ impl Drop for OwnedHandle {
         if !self.0.is_invalid() {
             unsafe {
                 let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct CoTaskMemBox<T>(*mut T);
-
-impl<T> Drop for CoTaskMemBox<T> {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                CoTaskMemFree(Some(self.0.cast::<c_void>()));
             }
         }
     }
@@ -205,7 +154,7 @@ pub fn frames_to_hns(frames: u32, sample_rate: u32) -> i64 {
     if frames == 0 || sample_rate == 0 {
         return 0;
     }
-    (((frames as u128) * 10_000_000 + (sample_rate as u128 - 1)) / (sample_rate as u128)) as i64
+    ((frames as u128) * 10_000_000).div_ceil(sample_rate as u128) as i64
 }
 
 /// Aligns `desired` frames to a valid multiple of `fundamental` clamped to `[min, max]`.
@@ -215,51 +164,7 @@ pub fn align_period_frames(desired: u32, min: u32, max: u32, fundamental: u32) -
     let clamped = desired.clamp(min, max);
     let step = fundamental.max(1);
     let rounded = ((clamped + step / 2) / step) * step;
-    let aligned = rounded.clamp(min, max);
-    if aligned < min {
-        min
-    } else if aligned > max {
-        max
-    } else {
-        aligned
-    }
-}
-
-fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-        .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))
-}
-
-fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
-    if pwstr.is_null() {
-        return String::new();
-    }
-    let s = unsafe { pwstr.to_string().unwrap_or_default() };
-    unsafe { CoTaskMemFree(Some(pwstr.0.cast::<c_void>())) };
-    s
-}
-
-fn get_device_id(device: &IMMDevice) -> Result<String, String> {
-    let id = unsafe { device.GetId() }.map_err(|e| format!("IMMDevice::GetId failed: {e}"))?;
-    Ok(pwstr_to_string_and_free(id))
-}
-
-fn get_device_friendly_name(device: &IMMDevice) -> String {
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return "Unknown Audio Device".to_string();
-    };
-    let Ok(mut prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
-        return "Unknown Audio Device".to_string();
-    };
-    let name = prop.to_string();
-    unsafe {
-        let _ = PropVariantClear(&mut prop);
-    }
-    if name.is_empty() {
-        "Unknown Audio Device".to_string()
-    } else {
-        name
-    }
+    rounded.clamp(min, max)
 }
 
 fn resolve_device(
@@ -529,7 +434,7 @@ fn probe_device(
 /// Probes the configured playback (render) endpoint.
 pub fn probe_render_device(config: &DriverConfig) -> Result<DeviceProfile, String> {
     let _com = ComGuard::new_mta()?;
-    let enumerator = create_enumerator()?;
+    let enumerator = create_device_enumerator()?;
     probe_device(
         &enumerator,
         eRender,
@@ -544,7 +449,7 @@ pub fn probe_capture_device(config: &DriverConfig) -> Result<Option<DeviceProfil
         return Ok(None);
     };
     let _com = ComGuard::new_mta()?;
-    let enumerator = create_enumerator()?;
+    let enumerator = create_device_enumerator()?;
     probe_device(&enumerator, eCapture, Some(input_id), config).map(Some)
 }
 
@@ -553,7 +458,7 @@ pub fn can_support_sample_rate(config: &DriverConfig, device_id: &str, sample_ra
     let Ok(_com) = ComGuard::new_mta() else {
         return false;
     };
-    let Ok(enumerator) = create_enumerator() else {
+    let Ok(enumerator) = create_device_enumerator() else {
         return false;
     };
     let Ok(device) = resolve_device(&enumerator, eRender, Some(device_id)) else {
@@ -583,13 +488,24 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
     ferric_common::enumerate_endpoints()
 }
 
+struct InitializedClient {
+    audio_client: IAudioClient,
+    event: OwnedHandle,
+    format: WasapiSampleFormat,
+    channels: u16,
+    sample_rate: u32,
+    buffer_frames: u32,
+    period_frames: u32,
+    stream_latency_frames: u32,
+}
+
 fn initialize_client_common(
     device: &IMMDevice,
     mode: AudioMode,
     requested_sample_rate: u32,
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
-) -> Result<(IAudioClient, OwnedHandle, WasapiSampleFormat, u16, u32, u32, u32, u32), String> {
+) -> Result<InitializedClient, String> {
     let mut client = activate_audio_client(device)?;
     let mix_raw = unsafe { client.GetMixFormat() }
         .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
@@ -685,7 +601,7 @@ fn initialize_client_common(
             let actual_period = match init_res {
                 Ok(()) => unsafe { client.GetBufferSize() }
                     .map_err(|e| format!("GetBufferSize failed: {e}"))?,
-                Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_HR => {
+                Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
                     let aligned_frames = unsafe { client.GetBufferSize() }
                         .map_err(|e| format!("GetBufferSize after alignment error failed: {e}"))?;
                     let aligned_hns = frames_to_hns(aligned_frames, requested_sample_rate);
@@ -730,16 +646,16 @@ fn initialize_client_common(
     let latency_hns = unsafe { client.GetStreamLatency() }.unwrap_or(0);
     let stream_latency_frames = hns_to_frames(latency_hns, actual_rate);
 
-    Ok((
-        client,
+    Ok(InitializedClient {
+        audio_client: client,
         event,
-        actual_format,
+        format: actual_format,
         channels,
-        actual_rate,
+        sample_rate: actual_rate,
         buffer_frames,
         period_frames,
         stream_latency_frames,
-    ))
+    })
 }
 
 /// Opens and initializes a WASAPI render stream on the current COM-initialized thread.
@@ -750,18 +666,9 @@ pub fn open_render_stream(
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
 ) -> Result<ActiveRenderStream, String> {
-    let enumerator = create_enumerator()?;
+    let enumerator = create_device_enumerator()?;
     let device = resolve_device(&enumerator, eRender, device_id)?;
-    let (
-        audio_client,
-        event,
-        format,
-        channels,
-        sample_rate,
-        buffer_frames,
-        period_frames,
-        stream_latency_frames,
-    ) = initialize_client_common(
+    let init = initialize_client_common(
         &device,
         mode,
         requested_sample_rate,
@@ -769,11 +676,11 @@ pub fn open_render_stream(
         preferred_sample_type,
     )?;
 
-    let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }
+    let render_client: IAudioRenderClient = unsafe { init.audio_client.GetService() }
         .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
 
     let (audio_clock, clock_frequency) =
-        match unsafe { audio_client.GetService::<IAudioClock>() } {
+        match unsafe { init.audio_client.GetService::<IAudioClock>() } {
             Ok(clock) => {
                 let freq = unsafe { clock.GetFrequency() }.unwrap_or(0);
                 (Some(clock), freq)
@@ -782,17 +689,17 @@ pub fn open_render_stream(
         };
 
     Ok(ActiveRenderStream {
-        audio_client,
+        audio_client: init.audio_client,
         render_client,
         audio_clock,
         clock_frequency,
-        event,
-        format,
-        channels,
-        sample_rate,
-        buffer_frames,
-        period_frames,
-        stream_latency_frames,
+        event: init.event,
+        format: init.format,
+        channels: init.channels,
+        sample_rate: init.sample_rate,
+        buffer_frames: init.buffer_frames,
+        period_frames: init.period_frames,
+        stream_latency_frames: init.stream_latency_frames,
         mode,
     })
 }
@@ -805,18 +712,9 @@ pub fn open_capture_stream(
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
 ) -> Result<ActiveCaptureStream, String> {
-    let enumerator = create_enumerator()?;
+    let enumerator = create_device_enumerator()?;
     let device = resolve_device(&enumerator, eCapture, device_id)?;
-    let (
-        audio_client,
-        event,
-        format,
-        channels,
-        sample_rate,
-        buffer_frames,
-        period_frames,
-        stream_latency_frames,
-    ) = initialize_client_common(
+    let init = initialize_client_common(
         &device,
         mode,
         requested_sample_rate,
@@ -824,19 +722,19 @@ pub fn open_capture_stream(
         preferred_sample_type,
     )?;
 
-    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
+    let capture_client: IAudioCaptureClient = unsafe { init.audio_client.GetService() }
         .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
 
     Ok(ActiveCaptureStream {
-        audio_client,
+        audio_client: init.audio_client,
         capture_client,
-        event,
-        format,
-        channels,
-        sample_rate,
-        buffer_frames,
-        period_frames,
-        stream_latency_frames,
+        event: init.event,
+        format: init.format,
+        channels: init.channels,
+        sample_rate: init.sample_rate,
+        buffer_frames: init.buffer_frames,
+        period_frames: init.period_frames,
+        stream_latency_frames: init.stream_latency_frames,
         mode,
     })
 }

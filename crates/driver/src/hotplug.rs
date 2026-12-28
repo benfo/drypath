@@ -17,13 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
+use ferric_common::win_com::create_device_enumerator;
 use windows::Win32::Foundation::{PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEngine_DeviceFormat, eCapture, eConsole, eRender,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMNotificationClient,
+    IMMNotificationClient_Impl, PKEY_AudioEngine_DeviceFormat, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows_core::{PCWSTR, implement};
 
@@ -411,16 +410,13 @@ fn hotplug_thread_main(
         return;
     };
 
-    let enumerator: IMMDeviceEnumerator =
-        match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = startup_tx.send(Err(format!(
-                    "Hotplug MMDeviceEnumerator creation failed: {e}"
-                )));
-                return;
-            }
-        };
+    let enumerator = match create_device_enumerator() {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = startup_tx.send(Err(format!("Hotplug {e}")));
+            return;
+        }
+    };
 
     let client: IMMNotificationClient = FerricNotificationClient {
         shared: Arc::clone(&shared),

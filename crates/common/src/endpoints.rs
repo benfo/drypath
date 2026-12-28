@@ -1,105 +1,22 @@
 //! Windows WASAPI endpoint enumeration shared by both `ferric-driver` (over IPC)
 //! and `ferric-panel` (for offline device selection when no ASIO host is active).
 
-use std::ffi::c_void;
-
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioClient, IAudioClient3, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+    DEVICE_STATE_ACTIVE, IAudioClient, IAudioClient3, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
-use windows_core::{HRESULT, Interface, PWSTR};
+use windows::Win32::System::Com::CLSCTX_ALL;
+use windows_core::Interface;
 
 use crate::ipc::{EndpointDirection, EndpointInfo};
-
-const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106_u32 as i32);
-
-struct ComGuard {
-    should_uninit: bool,
-}
-
-impl ComGuard {
-    fn new_mta() -> Result<Self, String> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self {
-                should_uninit: true,
-            })
-        } else if hr == RPC_E_CHANGED_MODE_HR {
-            Ok(Self {
-                should_uninit: false,
-            })
-        } else {
-            Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
-        }
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-struct CoTaskMemBox<T>(*mut T);
-
-impl<T> Drop for CoTaskMemBox<T> {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                CoTaskMemFree(Some(self.0.cast::<c_void>()));
-            }
-        }
-    }
-}
-
-fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
-    if pwstr.is_null() {
-        return String::new();
-    }
-    let s = unsafe { pwstr.to_string().unwrap_or_default() };
-    unsafe { CoTaskMemFree(Some(pwstr.0.cast::<c_void>())) };
-    s
-}
-
-fn get_device_id(device: &IMMDevice) -> Result<String, String> {
-    let id = unsafe { device.GetId() }.map_err(|e| format!("IMMDevice::GetId failed: {e}"))?;
-    Ok(pwstr_to_string_and_free(id))
-}
-
-fn get_device_friendly_name(device: &IMMDevice) -> String {
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return "Unknown Audio Device".to_string();
-    };
-    let Ok(mut prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
-        return "Unknown Audio Device".to_string();
-    };
-    let name = prop.to_string();
-    unsafe {
-        let _ = PropVariantClear(&mut prop);
-    }
-    if name.is_empty() {
-        "Unknown Audio Device".to_string()
-    } else {
-        name
-    }
-}
+use crate::win_com::{
+    CoTaskMemBox, ComGuard, create_device_enumerator, get_device_friendly_name, get_device_id,
+};
 
 /// Enumerates all active Windows WASAPI playback and capture endpoints along with
 /// their channel count and `IAudioClient3` shared-mode period bounds (when supported).
 pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
     let _com = ComGuard::new_mta()?;
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))?;
+    let enumerator = create_device_enumerator()?;
 
     let mut results = Vec::new();
 

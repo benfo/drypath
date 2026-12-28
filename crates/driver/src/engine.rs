@@ -176,11 +176,7 @@ impl InterleavedFifo {
 
     #[inline]
     fn available_frames(&self, channels: usize) -> usize {
-        if channels == 0 {
-            0
-        } else {
-            self.len / channels
-        }
+        self.len.checked_div(channels).unwrap_or(0)
     }
 
     #[inline]
@@ -617,6 +613,495 @@ fn prefill_and_start_render(stream: &ActiveRenderStream) -> Result<u64, String> 
     Ok(written)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamStep {
+    Continue,
+    ReleaseForIdle,
+    DeviceInvalidated,
+}
+
+/// Pre-allocated state owned exclusively by the real-time render thread.
+/// All buffers and lookup tables are initialized in [`RenderContext::new`] before streaming starts.
+struct RenderContext {
+    params: EngineStartParams,
+    sample_rate: u32,
+    wasapi_channels: usize,
+    in_channels: usize,
+    asio_frames: usize,
+    out_ptrs: [Vec<*const u8>; 2],
+    in_ptrs: [Vec<*mut u8>; 2],
+    cb_buffer_switch: Option<unsafe extern "C" fn(i32, i32)>,
+    cb_buffer_switch_time_info: Option<
+        unsafe extern "C" fn(*mut AsioTime, i32, i32) -> *mut AsioTime,
+    >,
+    use_time_info: bool,
+    capture_consumer: Option<Consumer<f32>>,
+    drift_comp: Option<CaptureDriftCompensator>,
+    excl_fifo: InterleavedFifo,
+    qpc_freq: u64,
+    idle_threshold_frames: u64,
+    standby_wait_ms: u32,
+    double_buf_idx: usize,
+    sample_pos: u64,
+    written_frames: u64,
+    silent_frames: u64,
+}
+
+impl RenderContext {
+    fn new(
+        params: EngineStartParams,
+        active_stream: &ActiveRenderStream,
+        written_frames: u64,
+        capture_input: Option<CaptureRingInput>,
+    ) -> Self {
+        let sample_rate = active_stream.sample_rate;
+        let wasapi_channels = active_stream.channels as usize;
+        let asio_frames = params.asio_buffer_frames as usize;
+        let in_channels = params.input_channels as usize;
+
+        // Pre-build flat lookup arrays for channel buffer pointers (zero allocations in RT loop).
+        let mut out_ptrs: [Vec<*const u8>; 2] = [
+            vec![std::ptr::null(); wasapi_channels],
+            vec![std::ptr::null(); wasapi_channels],
+        ];
+        let mut in_ptrs: [Vec<*mut u8>; 2] = [
+            vec![std::ptr::null_mut(); in_channels],
+            vec![std::ptr::null_mut(); in_channels],
+        ];
+        for b in &params.bindings {
+            if b.is_input {
+                if b.channel_num < in_channels {
+                    in_ptrs[0][b.channel_num] = b.buffers[0];
+                    in_ptrs[1][b.channel_num] = b.buffers[1];
+                }
+            } else if b.channel_num < wasapi_channels {
+                out_ptrs[0][b.channel_num] = b.buffers[0].cast_const();
+                out_ptrs[1][b.channel_num] = b.buffers[1].cast_const();
+            }
+        }
+
+        // Copy function pointers out of packed `AsioCallbacks` before entering the RT loop.
+        let cb_buffer_switch = params.callbacks.buffer_switch;
+        let cb_asio_message = params.callbacks.asio_message;
+        let cb_buffer_switch_time_info = params.callbacks.buffer_switch_time_info;
+
+        let use_time_info = cb_buffer_switch_time_info.is_some()
+            && cb_asio_message.is_some_and(|msg| unsafe {
+                msg(
+                    K_ASIO_SELECTOR_SUPPORTED,
+                    K_ASIO_SUPPORTS_TIME_INFO,
+                    std::ptr::null_mut::<c_void>(),
+                    std::ptr::null_mut(),
+                ) == 1
+            });
+
+        let (capture_consumer, drift_comp) = match capture_input {
+            Some(cap) if in_channels > 0 => {
+                let comp = CaptureDriftCompensator::new(
+                    in_channels,
+                    sample_rate,
+                    asio_frames,
+                    cap.capture_period_frames,
+                    cap.ring_capacity_frames,
+                    params.drift_compensation,
+                );
+                (Some(cap.consumer), Some(comp))
+            }
+            _ => (None, None),
+        };
+
+        let fifo_frames = (asio_frames.max(active_stream.buffer_frames as usize) * 4).max(1024);
+        let excl_fifo = InterleavedFifo::new(fifo_frames * wasapi_channels);
+
+        let idle_threshold_frames: u64 = if params.mode == AudioMode::Exclusive
+            && params.auto_release_exclusive
+            && params.auto_release_idle_ms > 0
+        {
+            ((sample_rate as u64) * (params.auto_release_idle_ms as u64)) / 1000
+        } else {
+            u64::MAX
+        };
+        let standby_wait_ms =
+            ((asio_frames as u64 * 1000) / (sample_rate as u64).max(1)).clamp(1, 20) as u32;
+
+        Self {
+            params,
+            sample_rate,
+            wasapi_channels,
+            in_channels,
+            asio_frames,
+            out_ptrs,
+            in_ptrs,
+            cb_buffer_switch,
+            cb_buffer_switch_time_info,
+            use_time_info,
+            capture_consumer,
+            drift_comp,
+            excl_fifo,
+            qpc_freq: query_qpc_freq(),
+            idle_threshold_frames,
+            standby_wait_ms,
+            double_buf_idx: 0,
+            sample_pos: 0,
+            written_frames,
+            silent_frames: 0,
+        }
+    }
+
+    /// Populates ASIO input buffers (via drift compensator) and invokes the host's callback.
+    fn invoke_host(&mut self, ts_ns: u64) {
+        let buf_idx = self.double_buf_idx;
+        if self.in_channels > 0
+            && let (Some(consumer), Some(comp)) =
+                (self.capture_consumer.as_mut(), self.drift_comp.as_mut())
+        {
+            let sample_type = self.params.asio_sample_type;
+            let in_ptrs = &self.in_ptrs[buf_idx];
+            let stats = comp.process(consumer, |frame, ch, sample| {
+                let ptr = in_ptrs[ch];
+                if !ptr.is_null() {
+                    unsafe {
+                        write_asio_sample(ptr, sample_type, frame, sample);
+                    }
+                }
+            });
+            self.params
+                .telemetry
+                .set_ring_fill_ratio(stats.ring_fill_ratio);
+            if stats.xrun {
+                self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if self.use_time_info {
+            if let Some(cb) = self.cb_buffer_switch_time_info {
+                let mut asio_time = AsioTime {
+                    reserved: [0; 4],
+                    time_info: AsioTimeInfo {
+                        speed: 1.0,
+                        system_time: AsioTimeStamp::from_u64(ts_ns),
+                        sample_position: AsioSamples::from_u64(self.sample_pos),
+                        sample_rate: self.sample_rate as f64,
+                        flags: K_SYSTEM_TIME_VALID | K_SAMPLE_POSITION_VALID | K_SAMPLE_RATE_VALID,
+                        reserved: [0; 12],
+                    },
+                    time_code: AsioTimeCode {
+                        speed: 0.0,
+                        time_code_samples: AsioSamples::from_u64(0),
+                        flags: 0,
+                        future: [0; 64],
+                    },
+                };
+                unsafe {
+                    let _ = cb(&mut asio_time, buf_idx as i32, ASIO_TRUE);
+                }
+            }
+        } else if let Some(cb) = self.cb_buffer_switch {
+            unsafe { cb(buf_idx as i32, ASIO_TRUE) };
+        }
+    }
+
+    #[inline]
+    fn advance_clock(&mut self, ts_ns: u64) {
+        self.sample_pos = self.sample_pos.wrapping_add(self.asio_frames as u64);
+        self.params
+            .telemetry
+            .sample_position
+            .store(self.sample_pos, Ordering::Release);
+        self.params
+            .telemetry
+            .timestamp_ns
+            .store(ts_ns, Ordering::Release);
+        self.double_buf_idx ^= 1;
+    }
+
+    /// Runs one tick in Exclusive standby mode, re-acquiring the hardware device as soon as the
+    /// host outputs non-silent audio.
+    fn step_standby(&mut self) -> Option<ActiveRenderStream> {
+        let ts_ns = now_ns(self.qpc_freq);
+        self.invoke_host(ts_ns);
+
+        let stats = unsafe {
+            scan_asio_output_peak(
+                &self.out_ptrs[self.double_buf_idx],
+                self.params.asio_sample_type,
+                self.asio_frames,
+            )
+        };
+        self.params.telemetry.set_peak_out(stats.peak);
+
+        let mut reopened_stream = None;
+        if !stats.is_silent
+            && let Ok(reopened) = open_render_stream(
+                self.params.output_device_id.as_deref(),
+                AudioMode::Exclusive,
+                self.sample_rate,
+                self.params.asio_buffer_frames,
+                self.params.asio_sample_type,
+            )
+        {
+            let (started, init_written) = if reopened.buffer_frames as usize == self.asio_frames {
+                // Write the wake-up block directly as the initial buffer so the attack isn't lost.
+                let mut w = 0u64;
+                if let Ok(dst) =
+                    unsafe { reopened.render_client.GetBuffer(reopened.buffer_frames) }
+                {
+                    unsafe {
+                        planar_asio_to_interleaved_wasapi(
+                            &self.out_ptrs[self.double_buf_idx],
+                            self.params.asio_sample_type,
+                            dst,
+                            reopened.format,
+                            self.wasapi_channels,
+                            self.asio_frames,
+                        );
+                    }
+                    if unsafe {
+                        reopened
+                            .render_client
+                            .ReleaseBuffer(reopened.buffer_frames, 0)
+                    }
+                    .is_ok()
+                    {
+                        w = reopened.buffer_frames as u64;
+                    }
+                }
+                (unsafe { reopened.audio_client.Start() }.is_ok(), w)
+            } else {
+                self.excl_fifo.clear();
+                match prefill_and_start_render(&reopened) {
+                    Ok(w) => (true, w),
+                    Err(_) => (false, 0),
+                }
+            };
+
+            if started {
+                self.written_frames = init_written;
+                self.silent_frames = 0;
+                self.params
+                    .telemetry
+                    .exclusive_released_for_idle
+                    .store(false, Ordering::Release);
+                reopened_stream = Some(reopened);
+            }
+        }
+
+        self.advance_clock(ts_ns);
+        reopened_stream
+    }
+
+    fn render_shared(&mut self, stream: &ActiveRenderStream) -> StreamStep {
+        let padding = match unsafe { stream.audio_client.GetCurrentPadding() } {
+            Ok(p) => p as usize,
+            Err(e) => {
+                if is_device_invalidated(&e) {
+                    return StreamStep::DeviceInvalidated;
+                }
+                self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                return StreamStep::Continue;
+            }
+        };
+
+        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring.
+        let target_max_padding =
+            (stream.period_frames as usize * 2).min(stream.buffer_frames as usize);
+        let mut avail = target_max_padding.saturating_sub(padding);
+        let mut block_peak = 0.0_f32;
+
+        while avail >= self.asio_frames {
+            let ts_ns = now_ns(self.qpc_freq);
+            self.invoke_host(ts_ns);
+
+            match unsafe { stream.render_client.GetBuffer(self.asio_frames as u32) } {
+                Ok(dst) => {
+                    let stats = unsafe {
+                        planar_asio_to_interleaved_wasapi(
+                            &self.out_ptrs[self.double_buf_idx],
+                            self.params.asio_sample_type,
+                            dst,
+                            stream.format,
+                            self.wasapi_channels,
+                            self.asio_frames,
+                        )
+                    };
+                    block_peak = block_peak.max(stats.peak);
+                    match unsafe {
+                        stream.render_client.ReleaseBuffer(self.asio_frames as u32, 0)
+                    } {
+                        Ok(()) => {
+                            self.written_frames =
+                                self.written_frames.saturating_add(self.asio_frames as u64);
+                        }
+                        Err(e) if is_device_invalidated(&e) => {
+                            return StreamStep::DeviceInvalidated;
+                        }
+                        Err(_) => {
+                            self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if is_device_invalidated(&e) {
+                        return StreamStep::DeviceInvalidated;
+                    }
+                    self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+
+            self.advance_clock(ts_ns);
+            avail -= self.asio_frames;
+        }
+
+        self.params.telemetry.set_peak_out(block_peak);
+        StreamStep::Continue
+    }
+
+    fn render_exclusive(&mut self, stream: &ActiveRenderStream) -> StreamStep {
+        let wasapi_frames = stream.buffer_frames as usize;
+        let (stats, invalidated) = if wasapi_frames == self.asio_frames {
+            self.render_exclusive_direct(stream)
+        } else {
+            self.render_exclusive_fifo(stream, wasapi_frames)
+        };
+
+        if invalidated {
+            return StreamStep::DeviceInvalidated;
+        }
+
+        if stats.is_silent {
+            self.silent_frames = self.silent_frames.saturating_add(wasapi_frames as u64);
+            if self.silent_frames >= self.idle_threshold_frames {
+                return StreamStep::ReleaseForIdle;
+            }
+        } else {
+            self.silent_frames = 0;
+        }
+        StreamStep::Continue
+    }
+
+    fn render_exclusive_direct(&mut self, stream: &ActiveRenderStream) -> (OutputBlockStats, bool) {
+        let ts_ns = now_ns(self.qpc_freq);
+        self.invoke_host(ts_ns);
+
+        let mut block_stats = OutputBlockStats {
+            peak: 0.0,
+            is_silent: true,
+        };
+        let mut invalidated = false;
+
+        match unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
+            Ok(dst) => {
+                block_stats = unsafe {
+                    planar_asio_to_interleaved_wasapi(
+                        &self.out_ptrs[self.double_buf_idx],
+                        self.params.asio_sample_type,
+                        dst,
+                        stream.format,
+                        self.wasapi_channels,
+                        self.asio_frames,
+                    )
+                };
+                match unsafe { stream.render_client.ReleaseBuffer(stream.buffer_frames, 0) } {
+                    Ok(()) => {
+                        self.written_frames = self
+                            .written_frames
+                            .saturating_add(stream.buffer_frames as u64);
+                    }
+                    Err(e) if is_device_invalidated(&e) => invalidated = true,
+                    Err(_) => {
+                        self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Err(e) => {
+                if is_device_invalidated(&e) {
+                    invalidated = true;
+                } else {
+                    self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        self.params.telemetry.set_peak_out(block_stats.peak);
+        self.advance_clock(ts_ns);
+        (block_stats, invalidated)
+    }
+
+    /// Bridges `wasapi_frames != asio_frames` (forced by Exclusive hardware alignment) through a
+    /// pre-allocated interleaved FIFO without allocating in the real-time loop.
+    fn render_exclusive_fifo(
+        &mut self,
+        stream: &ActiveRenderStream,
+        wasapi_frames: usize,
+    ) -> (OutputBlockStats, bool) {
+        let mut block_stats = OutputBlockStats {
+            peak: 0.0,
+            is_silent: true,
+        };
+        let mut invalidated = false;
+
+        while self.excl_fifo.available_frames(self.wasapi_channels) < wasapi_frames {
+            let ts_ns = now_ns(self.qpc_freq);
+            self.invoke_host(ts_ns);
+            for frame in 0..self.asio_frames {
+                for &ptr in self.out_ptrs[self.double_buf_idx]
+                    .iter()
+                    .take(self.wasapi_channels)
+                {
+                    let s = if !ptr.is_null() {
+                        unsafe { read_asio_sample(ptr, self.params.asio_sample_type, frame) }
+                    } else {
+                        0.0
+                    };
+                    let a = s.abs();
+                    if a > block_stats.peak {
+                        block_stats.peak = a;
+                    }
+                    if a >= 1e-6 {
+                        block_stats.is_silent = false;
+                    }
+                    self.excl_fifo.push(s);
+                }
+            }
+            self.advance_clock(ts_ns);
+        }
+
+        match unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
+            Ok(dst) => {
+                let bps = stream.format.bytes_per_sample();
+                for idx in 0..(wasapi_frames * self.wasapi_channels) {
+                    let s = self.excl_fifo.pop();
+                    unsafe {
+                        write_wasapi_sample(dst.add(idx * bps), stream.format, s);
+                    }
+                }
+                match unsafe { stream.render_client.ReleaseBuffer(stream.buffer_frames, 0) } {
+                    Ok(()) => {
+                        self.written_frames = self
+                            .written_frames
+                            .saturating_add(stream.buffer_frames as u64);
+                    }
+                    Err(e) if is_device_invalidated(&e) => invalidated = true,
+                    Err(_) => {
+                        self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Err(e) => {
+                if is_device_invalidated(&e) {
+                    invalidated = true;
+                } else {
+                    self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        self.params.telemetry.set_peak_out(block_stats.peak);
+        (block_stats, invalidated)
+    }
+}
+
 fn render_thread_main(
     stop_event: Arc<OwnedHandle>,
     params: EngineStartParams,
@@ -643,7 +1128,7 @@ fn render_thread_main(
         }
     };
 
-    let mut written_frames = match prefill_and_start_render(&active_stream) {
+    let written_frames = match prefill_and_start_render(&active_stream) {
         Ok(w) => w,
         Err(err) => {
             let _ = startup_tx.send(Err(err));
@@ -652,11 +1137,7 @@ fn render_thread_main(
     };
     let high_res_timer = HighResTimer::new();
 
-    let sample_rate = active_stream.sample_rate;
-    let wasapi_channels = active_stream.channels as usize;
-    let asio_frames = params.asio_buffer_frames as usize;
     let out_latency = active_stream.stream_latency_frames + active_stream.period_frames;
-
     params
         .telemetry
         .actual_period_frames
@@ -670,210 +1151,27 @@ fn render_thread_main(
         .exclusive_released_for_idle
         .store(false, Ordering::Release);
 
-    // Pre-build flat lookup arrays for channel buffer pointers (zero allocations in the audio loop).
-    let mut out_ptrs: [Vec<*const u8>; 2] = [
-        vec![std::ptr::null(); wasapi_channels],
-        vec![std::ptr::null(); wasapi_channels],
-    ];
-    let in_channels = params.input_channels as usize;
-    let mut in_ptrs: [Vec<*mut u8>; 2] = [
-        vec![std::ptr::null_mut(); in_channels],
-        vec![std::ptr::null_mut(); in_channels],
-    ];
-    for b in &params.bindings {
-        if b.is_input {
-            if b.channel_num < in_channels {
-                in_ptrs[0][b.channel_num] = b.buffers[0];
-                in_ptrs[1][b.channel_num] = b.buffers[1];
-            }
-        } else if b.channel_num < wasapi_channels {
-            out_ptrs[0][b.channel_num] = b.buffers[0].cast_const();
-            out_ptrs[1][b.channel_num] = b.buffers[1].cast_const();
-        }
-    }
-
-    // Copy function pointers out of packed `AsioCallbacks` before use.
-    let cb_buffer_switch = params.callbacks.buffer_switch;
-    let cb_asio_message = params.callbacks.asio_message;
-    let cb_buffer_switch_time_info = params.callbacks.buffer_switch_time_info;
-
-    // Query host once (before RT loop) whether it supports `bufferSwitchTimeInfo`.
-    let use_time_info = cb_buffer_switch_time_info.is_some()
-        && cb_asio_message.is_some_and(|msg| unsafe {
-            msg(
-                K_ASIO_SELECTOR_SUPPORTED,
-                K_ASIO_SUPPORTS_TIME_INFO,
-                std::ptr::null_mut::<c_void>(),
-                std::ptr::null_mut(),
-            ) == 1
-        });
-
-    // Pre-allocate capture drift compensator (zero allocations inside the RT audio loop).
-    let (mut capture_consumer, mut drift_comp) = match capture_input {
-        Some(cap) if in_channels > 0 => {
-            let comp = CaptureDriftCompensator::new(
-                in_channels,
-                sample_rate,
-                asio_frames,
-                cap.capture_period_frames,
-                cap.ring_capacity_frames,
-                params.drift_compensation,
-            );
-            (Some(cap.consumer), Some(comp))
-        }
-        _ => (None, None),
-    };
-
-    // Pre-allocate fallback FIFO for mismatched Exclusive alignment sizes (zero alloc in RT loop).
-    let fifo_frames = (asio_frames.max(active_stream.buffer_frames as usize) * 4).max(1024);
-    let mut excl_fifo = InterleavedFifo::new(fifo_frames * wasapi_channels);
-
-    let qpc_freq = query_qpc_freq();
-    let idle_threshold_frames: u64 = if params.mode == AudioMode::Exclusive
-        && params.auto_release_exclusive
-        && params.auto_release_idle_ms > 0
-    {
-        ((sample_rate as u64) * (params.auto_release_idle_ms as u64)) / 1000
-    } else {
-        u64::MAX
-    };
+    let mut ctx = RenderContext::new(params, &active_stream, written_frames, capture_input);
+    let mut stream_opt: Option<ActiveRenderStream> = Some(active_stream);
 
     // Signal successful stream startup to `IASIO::start()`.
     let _ = startup_tx.send(Ok(()));
 
-    let mut double_buf_idx: usize = 0;
-    let mut sample_pos: u64 = 0;
-    let mut silent_frames: u64 = 0;
-    let mut stream_opt: Option<ActiveRenderStream> = Some(active_stream);
-    let standby_wait_ms: u32 = ((asio_frames as u64 * 1000) / (sample_rate as u64).max(1)).clamp(1, 20) as u32;
-
-    let mut invoke_host = |buf_idx: usize, pos: u64, ts_ns: u64| {
-        // 1. Populate input ASIO buffers from capture ring buffer (lock-free, no-alloc,
-        //    with optional adaptive clock-drift compensation & Cubic Hermite resampling).
-        if in_channels > 0
-            && let (Some(consumer), Some(comp)) = (capture_consumer.as_mut(), drift_comp.as_mut())
-        {
-            let stats = comp.process(consumer, |frame, ch, sample| {
-                let ptr = in_ptrs[buf_idx][ch];
-                if !ptr.is_null() {
-                    unsafe {
-                        write_asio_sample(ptr, params.asio_sample_type, frame, sample);
-                    }
-                }
-            });
-            params.telemetry.set_ring_fill_ratio(stats.ring_fill_ratio);
-            if stats.xrun {
-                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // 2. Call host ASIO callback.
-        if use_time_info {
-            if let Some(cb) = cb_buffer_switch_time_info {
-                let mut asio_time = AsioTime {
-                    reserved: [0; 4],
-                    time_info: AsioTimeInfo {
-                        speed: 1.0,
-                        system_time: AsioTimeStamp::from_u64(ts_ns),
-                        sample_position: AsioSamples::from_u64(pos),
-                        sample_rate: sample_rate as f64,
-                        flags: K_SYSTEM_TIME_VALID | K_SAMPLE_POSITION_VALID | K_SAMPLE_RATE_VALID,
-                        reserved: [0; 12],
-                    },
-                    time_code: AsioTimeCode {
-                        speed: 0.0,
-                        time_code_samples: AsioSamples::from_u64(0),
-                        flags: 0,
-                        future: [0; 64],
-                    },
-                };
-                unsafe {
-                    let _ = cb(&mut asio_time, buf_idx as i32, ASIO_TRUE);
-                }
-            }
-        } else if let Some(cb) = cb_buffer_switch {
-            unsafe { cb(buf_idx as i32, ASIO_TRUE) };
-        }
-    };
-
     loop {
         // --- STANDBY MODE (Exclusive lock released due to idle silence) ---
         if stream_opt.is_none() {
-            let wait = unsafe { WaitForSingleObject(stop_event.raw(), standby_wait_ms) };
+            let wait = unsafe { WaitForSingleObject(stop_event.raw(), ctx.standby_wait_ms) };
             if wait == WAIT_OBJECT_0 {
                 break;
             }
-
-            let ts_ns = now_ns(qpc_freq);
-            invoke_host(double_buf_idx, sample_pos, ts_ns);
-            let stats = unsafe {
-                scan_asio_output_peak(
-                    &out_ptrs[double_buf_idx],
-                    params.asio_sample_type,
-                    asio_frames,
-                )
-            };
-            params.telemetry.set_peak_out(stats.peak);
-
-            if !stats.is_silent {
-                // Audio activity resumed — re-acquire WASAPI Exclusive Mode immediately!
-                if let Ok(reopened) = open_render_stream(
-                    params.output_device_id.as_deref(),
-                    AudioMode::Exclusive,
-                    sample_rate,
-                    params.asio_buffer_frames,
-                    params.asio_sample_type,
-                ) {
-                    let (started, init_written) = if reopened.buffer_frames as usize == asio_frames {
-                        // Write the wake-up block directly as the initial buffer so the attack isn't lost.
-                        let mut w = 0u64;
-                        if let Ok(dst) = unsafe { reopened.render_client.GetBuffer(reopened.buffer_frames) } {
-                            unsafe {
-                                planar_asio_to_interleaved_wasapi(
-                                    &out_ptrs[double_buf_idx],
-                                    params.asio_sample_type,
-                                    dst,
-                                    reopened.format,
-                                    wasapi_channels,
-                                    asio_frames,
-                                );
-                            }
-                            if unsafe { reopened.render_client.ReleaseBuffer(reopened.buffer_frames, 0) }.is_ok() {
-                                w = reopened.buffer_frames as u64;
-                            }
-                        }
-                        (unsafe { reopened.audio_client.Start() }.is_ok(), w)
-                    } else {
-                        excl_fifo.clear();
-                        match prefill_and_start_render(&reopened) {
-                            Ok(w) => (true, w),
-                            Err(_) => (false, 0),
-                        }
-                    };
-
-                    if started {
-                        written_frames = init_written;
-                        silent_frames = 0;
-                        params
-                            .telemetry
-                            .exclusive_released_for_idle
-                            .store(false, Ordering::Release);
-                        stream_opt = Some(reopened);
-                    }
-                }
+            if let Some(reopened) = ctx.step_standby() {
+                stream_opt = Some(reopened);
             }
-
-            sample_pos = sample_pos.wrapping_add(asio_frames as u64);
-            params.telemetry.sample_position.store(sample_pos, Ordering::Release);
-            params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
-            double_buf_idx ^= 1;
             continue;
         }
 
         // --- ACTIVE WASAPI STREAMING ---
-        let mut release_for_idle = false;
-        let mut device_invalidated = false;
-        if let Some(stream) = stream_opt.as_ref() {
+        let step = if let Some(stream) = stream_opt.as_ref() {
             // Exclusive Burst Guard: some Realtek/Intel SST drivers fire dozens of spurious
             // `render_event` bursts at startup to stuff a hidden ~100ms kernel FIFO. Pacing
             // against `IAudioClock::GetPosition()` prevents burst stuffing while staying
@@ -881,14 +1179,15 @@ fn render_thread_main(
             if stream.mode == AudioMode::Exclusive
                 && let Some(played) = stream.played_frames()
             {
-                if written_frames < played {
-                    written_frames = played;
+                if ctx.written_frames < played {
+                    ctx.written_frames = played;
                 }
-                let queued = written_frames - played;
+                let queued = ctx.written_frames - played;
                 let max_queued = stream.buffer_frames as u64;
                 if queued > max_queued {
                     let excess_frames = (queued - max_queued) as u32;
-                    let wait_hns = frames_to_hns(excess_frames, sample_rate).clamp(2_500, 100_000);
+                    let wait_hns =
+                        frames_to_hns(excess_frames, ctx.sample_rate).clamp(2_500, 100_000);
                     if high_res_timer.wait_or_stop(&stop_event, wait_hns) {
                         break;
                     }
@@ -908,226 +1207,33 @@ fn render_thread_main(
                 break;
             }
 
-            let mut block_stats = OutputBlockStats {
-                peak: 0.0,
-                is_silent: true,
-            };
-
             match stream.mode {
-                AudioMode::Shared => {
-                    let padding = match unsafe { stream.audio_client.GetCurrentPadding() } {
-                        Ok(p) => p as usize,
-                        Err(e) => {
-                            if is_device_invalidated(&e) {
-                                device_invalidated = true;
-                            } else {
-                                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                            }
-                            0
-                        }
-                    };
-                    if !device_invalidated {
-                        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring.
-                        let target_max_padding = (stream.period_frames as usize * 2)
-                            .min(stream.buffer_frames as usize);
-                        let mut avail = target_max_padding.saturating_sub(padding);
-                        while avail >= asio_frames {
-                            let ts_ns = now_ns(qpc_freq);
-                            invoke_host(double_buf_idx, sample_pos, ts_ns);
+                AudioMode::Shared => ctx.render_shared(stream),
+                AudioMode::Exclusive => ctx.render_exclusive(stream),
+            }
+        } else {
+            StreamStep::Continue
+        };
 
-                            match unsafe { stream.render_client.GetBuffer(asio_frames as u32) } {
-                                Ok(dst) => {
-                                    let stats = unsafe {
-                                        planar_asio_to_interleaved_wasapi(
-                                            &out_ptrs[double_buf_idx],
-                                            params.asio_sample_type,
-                                            dst,
-                                            stream.format,
-                                            wasapi_channels,
-                                            asio_frames,
-                                        )
-                                    };
-                                    if stats.peak > block_stats.peak {
-                                        block_stats.peak = stats.peak;
-                                    }
-                                    block_stats.is_silent &= stats.is_silent;
-                                    match unsafe {
-                                        stream.render_client.ReleaseBuffer(asio_frames as u32, 0)
-                                    } {
-                                        Ok(()) => {
-                                            written_frames =
-                                                written_frames.saturating_add(asio_frames as u64);
-                                        }
-                                        Err(e) if is_device_invalidated(&e) => {
-                                            device_invalidated = true;
-                                            break;
-                                        }
-                                        Err(_) => {
-                                            params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    if is_device_invalidated(&e) {
-                                        device_invalidated = true;
-                                    } else {
-                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    break;
-                                }
-                            }
-
-                            sample_pos = sample_pos.wrapping_add(asio_frames as u64);
-                            params.telemetry.sample_position.store(sample_pos, Ordering::Release);
-                            params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
-                            double_buf_idx ^= 1;
-                            avail -= asio_frames;
-                        }
-                        params.telemetry.set_peak_out(block_stats.peak);
-                    }
+        match step {
+            StreamStep::Continue => {}
+            StreamStep::DeviceInvalidated => {
+                ctx.params.telemetry.running.store(false, Ordering::Release);
+                if let Some(trigger) = &ctx.params.reset_trigger {
+                    trigger.notify();
                 }
-                AudioMode::Exclusive => {
-                    let wasapi_frames = stream.buffer_frames as usize;
-                    if wasapi_frames == asio_frames {
-                        let ts_ns = now_ns(qpc_freq);
-                        invoke_host(double_buf_idx, sample_pos, ts_ns);
-
-                        match unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
-                            Ok(dst) => {
-                                block_stats = unsafe {
-                                    planar_asio_to_interleaved_wasapi(
-                                        &out_ptrs[double_buf_idx],
-                                        params.asio_sample_type,
-                                        dst,
-                                        stream.format,
-                                        wasapi_channels,
-                                        asio_frames,
-                                    )
-                                };
-                                match unsafe {
-                                    stream.render_client.ReleaseBuffer(stream.buffer_frames, 0)
-                                } {
-                                    Ok(()) => {
-                                        written_frames = written_frames
-                                            .saturating_add(stream.buffer_frames as u64);
-                                    }
-                                    Err(e) if is_device_invalidated(&e) => {
-                                        device_invalidated = true;
-                                    }
-                                    Err(_) => {
-                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if is_device_invalidated(&e) {
-                                    device_invalidated = true;
-                                } else {
-                                    params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-
-                        sample_pos = sample_pos.wrapping_add(asio_frames as u64);
-                        params.telemetry.sample_position.store(sample_pos, Ordering::Release);
-                        params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
-                        params.telemetry.set_peak_out(block_stats.peak);
-                        double_buf_idx ^= 1;
-                    } else {
-                        // Hardware alignment forced `wasapi_frames != asio_frames`: bridge via pre-allocated FIFO.
-                        while excl_fifo.available_frames(wasapi_channels) < wasapi_frames {
-                            let ts_ns = now_ns(qpc_freq);
-                            invoke_host(double_buf_idx, sample_pos, ts_ns);
-                            for frame in 0..asio_frames {
-                                for &ptr in out_ptrs[double_buf_idx].iter().take(wasapi_channels) {
-                                    let s = if !ptr.is_null() {
-                                        unsafe { read_asio_sample(ptr, params.asio_sample_type, frame) }
-                                    } else {
-                                        0.0
-                                    };
-                                    let a = s.abs();
-                                    if a > block_stats.peak {
-                                        block_stats.peak = a;
-                                    }
-                                    if a >= 1e-6 {
-                                        block_stats.is_silent = false;
-                                    }
-                                    excl_fifo.push(s);
-                                }
-                            }
-                            sample_pos = sample_pos.wrapping_add(asio_frames as u64);
-                            params.telemetry.sample_position.store(sample_pos, Ordering::Release);
-                            params.telemetry.timestamp_ns.store(ts_ns, Ordering::Release);
-                            double_buf_idx ^= 1;
-                        }
-
-                        match unsafe { stream.render_client.GetBuffer(stream.buffer_frames) } {
-                            Ok(dst) => {
-                                let bps = stream.format.bytes_per_sample();
-                                for idx in 0..(wasapi_frames * wasapi_channels) {
-                                    let s = excl_fifo.pop();
-                                    unsafe {
-                                        write_wasapi_sample(dst.add(idx * bps), stream.format, s);
-                                    }
-                                }
-                                match unsafe {
-                                    stream.render_client.ReleaseBuffer(stream.buffer_frames, 0)
-                                } {
-                                    Ok(()) => {
-                                        written_frames = written_frames
-                                            .saturating_add(stream.buffer_frames as u64);
-                                    }
-                                    Err(e) if is_device_invalidated(&e) => {
-                                        device_invalidated = true;
-                                    }
-                                    Err(_) => {
-                                        params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if is_device_invalidated(&e) {
-                                    device_invalidated = true;
-                                } else {
-                                    params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        params.telemetry.set_peak_out(block_stats.peak);
-                    }
-
-                    // Exclusive Auto-Release idle silence tracking
-                    if !device_invalidated {
-                        if block_stats.is_silent {
-                            silent_frames = silent_frames.saturating_add(wasapi_frames as u64);
-                            if silent_frames >= idle_threshold_frames {
-                                release_for_idle = true;
-                            }
-                        } else {
-                            silent_frames = 0;
-                        }
-                    }
+                break;
+            }
+            StreamStep::ReleaseForIdle => {
+                if let Some(stream) = stream_opt.take() {
+                    let _ = unsafe { stream.audio_client.Stop() };
+                    drop(stream);
                 }
+                ctx.params
+                    .telemetry
+                    .exclusive_released_for_idle
+                    .store(true, Ordering::Release);
             }
-        }
-
-        if device_invalidated {
-            params.telemetry.running.store(false, Ordering::Release);
-            if let Some(trigger) = &params.reset_trigger {
-                trigger.notify();
-            }
-            break;
-        }
-
-        if release_for_idle {
-            if let Some(stream) = stream_opt.take() {
-                let _ = unsafe { stream.audio_client.Stop() };
-                drop(stream);
-            }
-            params
-                .telemetry
-                .exclusive_released_for_idle
-                .store(true, Ordering::Release);
         }
     }
 

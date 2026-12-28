@@ -264,11 +264,7 @@ fn worker_main(
             emit(
                 &event_tx,
                 &ctx,
-                PanelEvent::TelemetryUpdated(TelemetrySample {
-                    peak_in: 0.0,
-                    peak_out: 0.0,
-                    ring_fill_ratio: 0.0,
-                }),
+                PanelEvent::TelemetryUpdated(TelemetrySample::default()),
             );
             emit(&event_tx, &ctx, PanelEvent::Disconnected);
             last_connect_attempt = Instant::now();

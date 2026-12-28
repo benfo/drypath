@@ -5,6 +5,8 @@ pub mod endpoints;
 pub mod ipc;
 #[cfg(windows)]
 pub mod pipe_client;
+#[cfg(windows)]
+pub mod win_com;
 
 pub use config::{AudioMode, DriverConfig, SampleType};
 pub use constants::{

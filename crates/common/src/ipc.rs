@@ -38,7 +38,7 @@ pub struct DriverStatus {
     pub exclusive_released_for_idle: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub peak_in: f32,
     pub peak_out: f32,
