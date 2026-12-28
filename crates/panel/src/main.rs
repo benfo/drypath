@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod meters;
+
+use std::time::Duration;
 
 use eframe::egui;
 use ferric_common::config::{config_path, load_config};
@@ -11,14 +14,15 @@ use ferric_common::{
 };
 
 use crate::backend::{PanelBackend, PanelCommand, PanelEvent};
+use crate::meters::{MeterState, draw_peak_meter};
 
 const BUFFER_PRESETS: &[u32] = &[32, 48, 64, 96, 128, 192, 256, 384, 512, 1024];
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 560.0])
-            .with_min_inner_size([500.0, 480.0])
+            .with_inner_size([580.0, 650.0])
+            .with_min_inner_size([520.0, 560.0])
             .with_title(PANEL_WINDOW_TITLE),
         ..Default::default()
     };
@@ -36,6 +40,8 @@ struct FerricPanelApp {
     status: Option<DriverStatus>,
     devices: Vec<EndpointInfo>,
     telemetry: TelemetrySample,
+    meter_in: MeterState,
+    meter_out: MeterState,
     status_message: String,
     status_is_error: bool,
     dirty: bool,
@@ -53,6 +59,8 @@ impl FerricPanelApp {
                 peak_out: 0.0,
                 ring_fill_ratio: 0.0,
             },
+            meter_in: MeterState::default(),
+            meter_out: MeterState::default(),
             status_message: format!("Config: {}", config_path().display()),
             status_is_error: false,
             dirty: false,
@@ -164,6 +172,13 @@ fn format_endpoint_label(ep: &EndpointInfo) -> String {
 impl eframe::App for FerricPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.meter_in.update(self.telemetry.peak_in);
+        self.meter_out.update(self.telemetry.peak_out);
+
+        // Keep smooth meter decay animating at ~30 fps only while bars are non-silent.
+        if self.meter_in.is_animating() || self.meter_out.is_animating() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             // --- Header & Live Connection Badge ---
@@ -198,7 +213,59 @@ impl eframe::App for FerricPanelApp {
                 });
             });
             ui.label("Direct WASAPI low-latency audio driver (IAudioClient3 & Exclusive Mode)");
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+
+            // --- Live Telemetry & Latency Card ---
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(status) = &self.status {
+                            let rt_ms = status.input_latency_ms + status.output_latency_ms;
+                            let mode_str = match status.negotiated_mode {
+                                AudioMode::Shared => "Shared",
+                                AudioMode::Exclusive => "Exclusive",
+                            };
+                            ui.label(egui::RichText::new("Mode:").weak());
+                            ui.strong(mode_str);
+                            ui.separator();
+
+                            ui.label(egui::RichText::new("In:").weak());
+                            ui.strong(format!("{:.2} ms", status.input_latency_ms));
+                            ui.separator();
+
+                            ui.label(egui::RichText::new("Out:").weak());
+                            ui.strong(format!("{:.2} ms", status.output_latency_ms));
+                            ui.separator();
+
+                            ui.label(egui::RichText::new("Round-Trip:").weak());
+                            ui.strong(format!("{rt_ms:.2} ms"));
+                            ui.separator();
+
+                            ui.label(egui::RichText::new("Xruns:").weak());
+                            let xrun_color = if status.xruns == 0 {
+                                egui::Color32::from_rgb(70, 200, 110)
+                            } else {
+                                egui::Color32::from_rgb(235, 95, 95)
+                            };
+                            ui.colored_label(
+                                xrun_color,
+                                egui::RichText::new(status.xruns.to_string()).strong(),
+                            );
+                        } else {
+                            ui.weak("Live telemetry activates automatically when a DAW/host loads Ferric Audio.");
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    let connected = self.status.is_some();
+                    let has_input = self.config.input_device_id.is_some();
+                    draw_peak_meter(ui, "Out", &self.meter_out, connected);
+                    ui.add_space(4.0);
+                    draw_peak_meter(ui, "In", &self.meter_in, connected && has_input);
+                });
+
+            ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
 
