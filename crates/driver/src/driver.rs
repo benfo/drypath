@@ -27,6 +27,7 @@ use crate::asio_abi::{
 use crate::com::{
     CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count, module_handle,
 };
+use crate::drift::{recommended_ring_frames, recommended_target_frames};
 use crate::engine::{AudioEngine, ChannelBinding, EngineStartParams, SharedTelemetry};
 use crate::ffi_guard;
 use crate::ipc_server::{IpcHandler, IpcServer};
@@ -105,6 +106,29 @@ impl DriverState {
 
     fn set_error(&mut self, msg: impl Into<String>) {
         self.last_error = msg.into();
+    }
+}
+
+fn expected_input_latency_frames(
+    config: &DriverConfig,
+    asio_frames: u32,
+    cap_profile: &DeviceProfile,
+) -> u32 {
+    let base = cap_profile.stream_latency_frames + cap_profile.preferred_period_frames;
+    if config.drift_compensation {
+        let ring_frames = recommended_ring_frames(
+            cap_profile.sample_rate,
+            asio_frames as usize,
+            cap_profile.preferred_period_frames as usize,
+        );
+        let target = recommended_target_frames(
+            asio_frames as usize,
+            cap_profile.preferred_period_frames as usize,
+            ring_frames,
+        ) as u32;
+        base.saturating_add(target)
+    } else {
+        base
     }
 }
 
@@ -295,8 +319,9 @@ impl IpcHandler for DriverIpcHandler {
                 }
                 match capture_res {
                     Ok(Some(cap)) => {
+                        let asio_frames = state.buffer_size.max(1) as u32;
                         self.telemetry.input_latency_frames.store(
-                            cap.stream_latency_frames + cap.preferred_period_frames,
+                            expected_input_latency_frames(&config, asio_frames, &cap),
                             Ordering::Release,
                         );
                         state.capture_profile = Some(cap);
@@ -546,8 +571,9 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
 
         match capture_res {
             Ok(Some(cap_profile)) => {
+                let asio_frames = state.buffer_size.max(1) as u32;
                 driver.telemetry.input_latency_frames.store(
-                    cap_profile.stream_latency_frames + cap_profile.preferred_period_frames,
+                    expected_input_latency_frames(&state.config, asio_frames, &cap_profile),
                     Ordering::Release,
                 );
                 state.capture_profile = Some(cap_profile);
@@ -660,6 +686,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
                 asio_sample_type: state.config.sample_type,
                 output_channels,
                 input_channels,
+                drift_compensation: state.config.drift_compensation,
                 auto_release_exclusive: state.config.auto_release_exclusive,
                 auto_release_idle_ms: state.config.auto_release_idle_ms,
                 bindings,

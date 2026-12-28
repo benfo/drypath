@@ -33,6 +33,9 @@ use crate::convert::{
     OutputBlockStats, planar_asio_to_interleaved_wasapi, read_asio_sample, read_wasapi_sample,
     scan_asio_output_peak, write_asio_sample, write_wasapi_sample,
 };
+use crate::drift::{
+    CaptureDriftCompensator, recommended_ring_frames, recommended_target_frames,
+};
 use crate::wasapi::{
     ActiveRenderStream, ComGuard, OwnedHandle, frames_to_hns, open_capture_stream,
     open_render_stream,
@@ -108,6 +111,7 @@ pub struct EngineStartParams {
     pub asio_sample_type: SampleType,
     pub output_channels: u16,
     pub input_channels: u16,
+    pub drift_compensation: bool,
     pub auto_release_exclusive: bool,
     pub auto_release_idle_ms: u32,
     pub bindings: Vec<ChannelBinding>,
@@ -214,6 +218,17 @@ fn now_ns(qpc_freq: u64) -> u64 {
     ((counter.max(0) as u128) * 1_000_000_000 / (qpc_freq as u128)) as u64
 }
 
+struct CaptureStartupInfo {
+    input_latency_frames: u32,
+    period_frames: u32,
+}
+
+struct CaptureRingInput {
+    consumer: Consumer<f32>,
+    capture_period_frames: usize,
+    ring_capacity_frames: usize,
+}
+
 /// Active running audio engine owning the MMCSS render (and optional capture) threads.
 pub struct AudioEngine {
     stop_event: Arc<OwnedHandle>,
@@ -233,12 +248,16 @@ impl AudioEngine {
             && params.input_channels > 0
             && params.bindings.iter().any(|b| b.is_input);
 
-        let (capture_thread, capture_consumer) = if has_active_inputs {
+        let (capture_thread, capture_input) = if has_active_inputs {
             let cap_ch = params.input_channels as usize;
-            let ring_frames = (params.asio_buffer_frames as usize * 8).max(4096);
+            let ring_frames = recommended_ring_frames(
+                params.sample_rate,
+                params.asio_buffer_frames as usize,
+                params.asio_buffer_frames as usize,
+            );
             let (producer, consumer) = RingBuffer::<f32>::new(ring_frames * cap_ch);
 
-            let (cap_tx, cap_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+            let (cap_tx, cap_rx) = mpsc::sync_channel::<Result<CaptureStartupInfo, String>>(1);
             let cap_stop = Arc::clone(&stop_event);
             let cap_telemetry = Arc::clone(&telemetry);
             let cap_device_id = params.input_device_id.clone();
@@ -266,8 +285,8 @@ impl AudioEngine {
                 })
                 .map_err(|e| format!("Failed to spawn capture thread: {e}"))?;
 
-            let cap_latency_frames = match cap_rx.recv() {
-                Ok(Ok(lat)) => lat,
+            let cap_info = match cap_rx.recv() {
+                Ok(Ok(info)) => info,
                 Ok(Err(err)) => {
                     unsafe {
                         let _ = SetEvent(stop_event.raw());
@@ -283,11 +302,28 @@ impl AudioEngine {
                     return Err("Capture thread exited unexpectedly during startup".to_string());
                 }
             };
-            telemetry
-                .input_latency_frames
-                .store(cap_latency_frames, Ordering::Release);
+            let drift_target_frames = if params.drift_compensation {
+                recommended_target_frames(
+                    params.asio_buffer_frames as usize,
+                    cap_info.period_frames as usize,
+                    ring_frames,
+                ) as u32
+            } else {
+                0
+            };
+            telemetry.input_latency_frames.store(
+                cap_info.input_latency_frames.saturating_add(drift_target_frames),
+                Ordering::Release,
+            );
 
-            (Some(handle), Some(consumer))
+            (
+                Some(handle),
+                Some(CaptureRingInput {
+                    consumer,
+                    capture_period_frames: cap_info.period_frames as usize,
+                    ring_capacity_frames: ring_frames,
+                }),
+            )
         } else {
             telemetry.input_latency_frames.store(0, Ordering::Release);
             (None, None)
@@ -299,7 +335,7 @@ impl AudioEngine {
             .name("ferric-wasapi-render".to_string())
             .spawn(move || {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-                    render_thread_main(render_stop, params, capture_consumer, tx);
+                    render_thread_main(render_stop, params, capture_input, tx);
                 }));
             })
             .map_err(|e| format!("Failed to spawn render thread: {e}"))?;
@@ -375,7 +411,7 @@ fn capture_thread_main(
     sample_type: SampleType,
     mut producer: Producer<f32>,
     telemetry: Arc<SharedTelemetry>,
-    startup_tx: mpsc::SyncSender<Result<u32, String>>,
+    startup_tx: mpsc::SyncSender<Result<CaptureStartupInfo, String>>,
 ) {
     let Ok(_com) = ComGuard::new_mta() else {
         let _ = startup_tx.send(Err("Capture thread CoInitializeEx failed".to_string()));
@@ -402,8 +438,11 @@ fn capture_thread_main(
         return;
     }
 
-    let input_latency = stream.stream_latency_frames + stream.period_frames;
-    let _ = startup_tx.send(Ok(input_latency));
+    let input_latency_frames = stream.stream_latency_frames + stream.period_frames;
+    let _ = startup_tx.send(Ok(CaptureStartupInfo {
+        input_latency_frames,
+        period_frames: stream.period_frames,
+    }));
 
     let channels = stream.channels as usize;
     let bps = stream.format.bytes_per_sample();
@@ -548,7 +587,7 @@ fn prefill_and_start_render(stream: &ActiveRenderStream) -> Result<u64, String> 
 fn render_thread_main(
     stop_event: Arc<OwnedHandle>,
     params: EngineStartParams,
-    mut capture_consumer: Option<Consumer<f32>>,
+    capture_input: Option<CaptureRingInput>,
     startup_tx: mpsc::SyncSender<Result<(), String>>,
 ) {
     let Ok(_com) = ComGuard::new_mta() else {
@@ -636,6 +675,22 @@ fn render_thread_main(
             ) == 1
         });
 
+    // Pre-allocate capture drift compensator (zero allocations inside the RT audio loop).
+    let (mut capture_consumer, mut drift_comp) = match capture_input {
+        Some(cap) if in_channels > 0 => {
+            let comp = CaptureDriftCompensator::new(
+                in_channels,
+                sample_rate,
+                asio_frames,
+                cap.capture_period_frames,
+                cap.ring_capacity_frames,
+                params.drift_compensation,
+            );
+            (Some(cap.consumer), Some(comp))
+        }
+        _ => (None, None),
+    };
+
     // Pre-allocate fallback FIFO for mismatched Exclusive alignment sizes (zero alloc in RT loop).
     let fifo_frames = (asio_frames.max(active_stream.buffer_frames as usize) * 4).max(1024);
     let mut excl_fifo = InterleavedFifo::new(fifo_frames * wasapi_channels);
@@ -660,43 +715,22 @@ fn render_thread_main(
     let standby_wait_ms: u32 = ((asio_frames as u64 * 1000) / (sample_rate as u64).max(1)).clamp(1, 20) as u32;
 
     let mut invoke_host = |buf_idx: usize, pos: u64, ts_ns: u64| {
-        // 1. Populate input ASIO buffers from capture ring buffer (lock-free, no-alloc).
-        if in_channels > 0 {
-            if let Some(consumer) = capture_consumer.as_mut() {
-                let cap = consumer.buffer().capacity().max(1) as f32;
-                let fill = (consumer.slots() as f32) / cap;
-                params.telemetry.set_ring_fill_ratio(fill);
-
-                let needed = asio_frames * in_channels;
-                if let Ok(chunk) = consumer.read_chunk(needed) {
-                    let (s1, s2) = chunk.as_slices();
-                    let mut s_idx = 0usize;
-                    for frame in 0..asio_frames {
-                        for ch in 0..in_channels {
-                            let sample = if s_idx < s1.len() {
-                                s1[s_idx]
-                            } else {
-                                s2[s_idx - s1.len()]
-                            };
-                            s_idx += 1;
-                            let ptr = in_ptrs[buf_idx][ch];
-                            if !ptr.is_null() {
-                                unsafe {
-                                    write_asio_sample(ptr, params.asio_sample_type, frame, sample);
-                                }
-                            }
-                        }
-                    }
-                    chunk.commit_all();
-                } else {
-                    // Zero-fill input buffers if capture hasn't buffered enough frames yet.
-                    let bytes = asio_frames * params.asio_sample_type.bytes_per_sample();
-                    for &ptr in &in_ptrs[buf_idx] {
-                        if !ptr.is_null() {
-                            unsafe { std::ptr::write_bytes(ptr, 0, bytes) };
-                        }
+        // 1. Populate input ASIO buffers from capture ring buffer (lock-free, no-alloc,
+        //    with optional adaptive clock-drift compensation & Cubic Hermite resampling).
+        if in_channels > 0
+            && let (Some(consumer), Some(comp)) = (capture_consumer.as_mut(), drift_comp.as_mut())
+        {
+            let stats = comp.process(consumer, |frame, ch, sample| {
+                let ptr = in_ptrs[buf_idx][ch];
+                if !ptr.is_null() {
+                    unsafe {
+                        write_asio_sample(ptr, params.asio_sample_type, frame, sample);
                     }
                 }
+            });
+            params.telemetry.set_ring_fill_ratio(stats.ring_fill_ratio);
+            if stats.xrun {
+                params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
             }
         }
 

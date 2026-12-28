@@ -4,6 +4,7 @@
 pub mod asio_abi;
 pub mod com;
 pub mod convert;
+pub mod drift;
 pub mod driver;
 pub mod engine;
 pub mod ipc_server;
