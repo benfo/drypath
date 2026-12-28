@@ -1,0 +1,1013 @@
+//! `IASIO` COM object implementation for Ferric Audio backed by the direct WASAPI audio engine.
+
+use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ferric_common::config::load_config;
+use ferric_common::{AudioMode, DRIVER_NAME, DRIVER_VERSION, DriverConfig};
+use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
+use windows_core::{GUID, HRESULT};
+
+use crate::asio_abi::{
+    ASE_HW_MALFUNCTION, ASE_INVALID_MODE, ASE_INVALID_PARAMETER, ASE_NOT_PRESENT, ASE_OK,
+    ASIO_FALSE, ASIO_TRUE, AsioBool, AsioBufferInfo, AsioCallbacks, AsioChannelInfo,
+    AsioClockSource, AsioError, AsioSampleRate, AsioSamples, AsioTimeStamp, IAsioVtbl,
+    to_asio_sample_type, write_c_string,
+};
+use crate::com::{CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count};
+use crate::engine::{AudioEngine, ChannelBinding, EngineStartParams, SharedTelemetry};
+use crate::ffi_guard;
+use crate::wasapi::{
+    DeviceProfile, can_support_sample_rate, probe_capture_device, probe_render_device,
+};
+
+struct AllocatedChannel {
+    is_input: bool,
+    channel_num: i32,
+    /// Owns the backing memory handed to the ASIO host in `AsioBufferInfo::buffers`.
+    double_buffers: [Vec<u8>; 2],
+}
+
+struct DriverState {
+    initialized: bool,
+    sys_handle: usize,
+    config: DriverConfig,
+    render_profile: Option<DeviceProfile>,
+    capture_profile: Option<DeviceProfile>,
+    sample_rate: f64,
+    buffer_size: i32,
+    channels: Vec<AllocatedChannel>,
+    callbacks: Option<AsioCallbacks>,
+    engine: Option<AudioEngine>,
+    last_error: String,
+}
+
+impl DriverState {
+    fn new() -> Self {
+        let config = load_config();
+        let sample_rate = config.sample_rate as f64;
+        let buffer_size = config.buffer_frames as i32;
+        Self {
+            initialized: false,
+            sys_handle: 0,
+            config,
+            render_profile: None,
+            capture_profile: None,
+            sample_rate,
+            buffer_size,
+            channels: Vec::new(),
+            callbacks: None,
+            engine: None,
+            last_error: String::new(),
+        }
+    }
+
+    fn num_inputs(&self) -> i32 {
+        self.capture_profile
+            .as_ref()
+            .map(|p| p.channels as i32)
+            .unwrap_or(0)
+    }
+
+    fn num_outputs(&self) -> i32 {
+        self.render_profile
+            .as_ref()
+            .map(|p| p.channels as i32)
+            .unwrap_or(0)
+    }
+
+    fn buffer_bounds(&self) -> (i32, i32, i32, i32) {
+        if let Some(profile) = &self.render_profile {
+            // Lock min == max == preferred (granularity = 0), matching hardware ASIO drivers
+            // (Focusrite/ASIO4ALL/FlexASIO) so JUCE-based hosts like Melodics honor our
+            // configured low-latency period instead of overriding it to 512/1024 frames.
+            let pref = profile.preferred_period_frames as i32;
+            (pref, pref, pref, 0)
+        } else {
+            let pref = self.buffer_size.clamp(64, 2048);
+            (pref, pref, pref, 0)
+        }
+    }
+
+    fn set_error(&mut self, msg: impl Into<String>) {
+        self.last_error = msg.into();
+    }
+}
+
+#[repr(C)]
+pub struct FerricAsioDriver {
+    pub lp_vtbl: *const IAsioVtbl,
+    ref_count: AtomicU32,
+    telemetry: Arc<SharedTelemetry>,
+    state: Mutex<DriverState>,
+}
+
+impl Drop for FerricAsioDriver {
+    fn drop(&mut self) {
+        // Always stop and join audio threads before channel buffers are dropped.
+        let engine = self.state.get_mut().ok().and_then(|s| s.engine.take());
+        if let Some(mut eng) = engine {
+            eng.stop();
+        }
+    }
+}
+
+static IASIO_VTBL: IAsioVtbl = IAsioVtbl {
+    query_interface: asio_query_interface,
+    add_ref: asio_add_ref,
+    release: asio_release,
+    init: asio_init,
+    get_driver_name: asio_get_driver_name,
+    get_driver_version: asio_get_driver_version,
+    get_error_message: asio_get_error_message,
+    start: asio_start,
+    stop: asio_stop,
+    get_channels: asio_get_channels,
+    get_latencies: asio_get_latencies,
+    get_buffer_size: asio_get_buffer_size,
+    can_sample_rate: asio_can_sample_rate,
+    get_sample_rate: asio_get_sample_rate,
+    set_sample_rate: asio_set_sample_rate,
+    get_clock_sources: asio_get_clock_sources,
+    set_clock_source: asio_set_clock_source,
+    get_sample_position: asio_get_sample_position,
+    get_channel_info: asio_get_channel_info,
+    create_buffers: asio_create_buffers,
+    dispose_buffers: asio_dispose_buffers,
+    control_panel: asio_control_panel,
+    future: asio_future,
+    output_ready: asio_output_ready,
+};
+
+impl FerricAsioDriver {
+    pub fn new_raw() -> *mut Self {
+        increment_object_count();
+        Box::into_raw(Box::new(Self {
+            lp_vtbl: &IASIO_VTBL,
+            ref_count: AtomicU32::new(1),
+            telemetry: Arc::new(SharedTelemetry::default()),
+            state: Mutex::new(DriverState::new()),
+        }))
+    }
+
+    #[inline]
+    unsafe fn from_ptr<'a>(this: *mut c_void) -> Option<&'a Self> {
+        if this.is_null() {
+            None
+        } else {
+            Some(unsafe { &*(this as *const Self) })
+        }
+    }
+
+    /// Stops any running audio engine without holding `self.state` during thread join
+    /// (prevents deadlock if the host's `bufferSwitch` calls back into `IASIO`).
+    fn stop_engine_unlocked(&self) {
+        let engine = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.engine.take());
+        if let Some(mut eng) = engine {
+            eng.stop();
+        }
+    }
+}
+
+unsafe extern "system" fn asio_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv_object: *mut *mut c_void,
+) -> HRESULT {
+    ffi_guard(E_FAIL, || {
+        if ppv_object.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *ppv_object = std::ptr::null_mut();
+        }
+        if this.is_null() || riid.is_null() {
+            return E_POINTER;
+        }
+        let iid = unsafe { *riid };
+        // Steinberg ASIO hosts pass the driver's own CLSID as `riid` in `CoCreateInstance`.
+        if iid == IID_IUNKNOWN || iid == CLSID_FERRIC_AUDIO {
+            unsafe {
+                asio_add_ref(this);
+                *ppv_object = this;
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })
+}
+
+unsafe extern "system" fn asio_add_ref(this: *mut c_void) -> u32 {
+    ffi_guard(0, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return 0;
+        };
+        driver.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    })
+}
+
+unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
+    ffi_guard(0, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return 0;
+        };
+        let prev = driver.ref_count.fetch_sub(1, Ordering::Release);
+        let remaining = prev.saturating_sub(1);
+        if remaining == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe {
+                drop(Box::from_raw(this as *mut FerricAsioDriver));
+            }
+            decrement_object_count();
+        }
+        remaining
+    })
+}
+
+unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) -> AsioBool {
+    ffi_guard(ASIO_FALSE, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASIO_FALSE;
+        };
+        driver.stop_engine_unlocked();
+
+        let config = load_config();
+        let render_res = probe_render_device(&config);
+        let capture_res = probe_capture_device(&config);
+
+        let Ok(mut state) = driver.state.lock() else {
+            return ASIO_FALSE;
+        };
+        state.config = config;
+        state.sys_handle = sys_handle as usize;
+
+        match render_res {
+            Ok(render_profile) => {
+                state.sample_rate = render_profile.sample_rate as f64;
+                state.buffer_size = render_profile.preferred_period_frames as i32;
+                driver
+                    .telemetry
+                    .actual_period_frames
+                    .store(render_profile.preferred_period_frames, Ordering::Release);
+                driver.telemetry.output_latency_frames.store(
+                    render_profile.stream_latency_frames + render_profile.preferred_period_frames,
+                    Ordering::Release,
+                );
+                state.render_profile = Some(render_profile);
+            }
+            Err(err) => {
+                state.initialized = false;
+                state.set_error(err);
+                return ASIO_FALSE;
+            }
+        }
+
+        match capture_res {
+            Ok(Some(cap_profile)) => {
+                driver.telemetry.input_latency_frames.store(
+                    cap_profile.stream_latency_frames + cap_profile.preferred_period_frames,
+                    Ordering::Release,
+                );
+                state.capture_profile = Some(cap_profile);
+            }
+            Ok(None) => {
+                driver.telemetry.input_latency_frames.store(0, Ordering::Release);
+                state.capture_profile = None;
+            }
+            Err(err) => {
+                // Non-fatal: disable capture if configured input device is unavailable, still allow playback.
+                driver.telemetry.input_latency_frames.store(0, Ordering::Release);
+                state.capture_profile = None;
+                state.set_error(format!("Capture disabled: {err}"));
+            }
+        }
+
+        state.initialized = true;
+        ASIO_TRUE
+    })
+}
+
+unsafe extern "system" fn asio_get_driver_name(_this: *mut c_void, name: *mut c_char) {
+    ffi_guard((), || {
+        if name.is_null() {
+            return;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(name, 32) };
+        write_c_string(dst, DRIVER_NAME);
+    })
+}
+
+unsafe extern "system" fn asio_get_driver_version(_this: *mut c_void) -> i32 {
+    ffi_guard(0, || DRIVER_VERSION)
+}
+
+unsafe extern "system" fn asio_get_error_message(this: *mut c_void, string: *mut c_char) {
+    ffi_guard((), || {
+        if string.is_null() {
+            return;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(string, 124) };
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            write_c_string(dst, "Null driver pointer");
+            return;
+        };
+        let Ok(state) = driver.state.lock() else {
+            write_c_string(dst, "Internal driver lock poisoned");
+            return;
+        };
+        write_c_string(dst, &state.last_error);
+    })
+}
+
+unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        driver.stop_engine_unlocked();
+
+        let start_params = {
+            let Ok(mut state) = driver.state.lock() else {
+                return ASE_INVALID_MODE;
+            };
+            if !state.initialized || state.channels.is_empty() {
+                state.set_error("Buffers must be created before calling start()");
+                return ASE_INVALID_MODE;
+            }
+            let Some(callbacks) = state.callbacks else {
+                state.set_error("Missing ASIO host callbacks");
+                return ASE_INVALID_MODE;
+            };
+            let Some(render_profile) = &state.render_profile else {
+                state.set_error("No WASAPI render device available");
+                return ASE_NOT_PRESENT;
+            };
+            let output_device_id = Some(render_profile.device_id.clone());
+            let output_channels = render_profile.channels;
+            let input_device_id = state
+                .capture_profile
+                .as_ref()
+                .map(|p| p.device_id.clone());
+            let input_channels = state
+                .capture_profile
+                .as_ref()
+                .map(|p| p.channels)
+                .unwrap_or(0);
+
+            let bindings: Vec<ChannelBinding> = state
+                .channels
+                .iter_mut()
+                .map(|c| ChannelBinding {
+                    is_input: c.is_input,
+                    channel_num: c.channel_num as usize,
+                    buffers: [
+                        c.double_buffers[0].as_mut_ptr(),
+                        c.double_buffers[1].as_mut_ptr(),
+                    ],
+                })
+                .collect();
+
+            EngineStartParams {
+                mode: state.config.mode,
+                output_device_id,
+                input_device_id,
+                sample_rate: state.sample_rate.round() as u32,
+                asio_buffer_frames: state.buffer_size as u32,
+                asio_sample_type: state.config.sample_type,
+                output_channels,
+                input_channels,
+                auto_release_exclusive: state.config.auto_release_exclusive,
+                auto_release_idle_ms: state.config.auto_release_idle_ms,
+                bindings,
+                callbacks,
+                telemetry: Arc::clone(&driver.telemetry),
+            }
+        };
+
+        // Start audio threads outside the mutex so host callbacks never contend with `state`.
+        match AudioEngine::start(start_params) {
+            Ok(engine) => {
+                if let Ok(mut state) = driver.state.lock() {
+                    state.engine = Some(engine);
+                    state.last_error.clear();
+                    ASE_OK
+                } else {
+                    ASE_INVALID_MODE
+                }
+            }
+            Err(err) => {
+                if let Ok(mut state) = driver.state.lock() {
+                    state.set_error(err);
+                }
+                ASE_HW_MALFUNCTION
+            }
+        }
+    })
+}
+
+unsafe extern "system" fn asio_stop(this: *mut c_void) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        driver.stop_engine_unlocked();
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_get_channels(
+    this: *mut c_void,
+    num_input_channels: *mut i32,
+    num_output_channels: *mut i32,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if num_input_channels.is_null() || num_output_channels.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let Ok(state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        if !state.initialized {
+            return ASE_NOT_PRESENT;
+        }
+        unsafe {
+            *num_input_channels = state.num_inputs();
+            *num_output_channels = state.num_outputs();
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_get_latencies(
+    this: *mut c_void,
+    input_latency: *mut i32,
+    output_latency: *mut i32,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if input_latency.is_null() || output_latency.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let in_lat = driver
+            .telemetry
+            .input_latency_frames
+            .load(Ordering::Acquire) as i32;
+        let out_lat = driver
+            .telemetry
+            .output_latency_frames
+            .load(Ordering::Acquire) as i32;
+        unsafe {
+            *input_latency = in_lat;
+            *output_latency = out_lat;
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_get_buffer_size(
+    this: *mut c_void,
+    min_size: *mut i32,
+    max_size: *mut i32,
+    preferred_size: *mut i32,
+    granularity: *mut i32,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if min_size.is_null()
+            || max_size.is_null()
+            || preferred_size.is_null()
+            || granularity.is_null()
+        {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let Ok(state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        if !state.initialized {
+            return ASE_NOT_PRESENT;
+        }
+        let (min, max, pref, gran) = state.buffer_bounds();
+        unsafe {
+            *min_size = min;
+            *max_size = max;
+            *preferred_size = pref;
+            *granularity = gran;
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_can_sample_rate(
+    this: *mut c_void,
+    sample_rate: AsioSampleRate,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_PARAMETER, || {
+        if sample_rate <= 0.0 || !sample_rate.is_finite() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let (config, device_id, current_rate) = {
+            let Ok(state) = driver.state.lock() else {
+                return ASE_INVALID_MODE;
+            };
+            let Some(profile) = &state.render_profile else {
+                return ASE_NOT_PRESENT;
+            };
+            (
+                state.config.clone(),
+                profile.device_id.clone(),
+                profile.sample_rate,
+            )
+        };
+
+        let req_rate = sample_rate.round() as u32;
+        if req_rate == current_rate {
+            return ASE_OK;
+        }
+        if can_support_sample_rate(&config, &device_id, req_rate) {
+            ASE_OK
+        } else {
+            ASE_NOT_PRESENT
+        }
+    })
+}
+
+unsafe extern "system" fn asio_get_sample_rate(
+    this: *mut c_void,
+    sample_rate: *mut AsioSampleRate,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if sample_rate.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let Ok(state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        if !state.initialized {
+            return ASE_NOT_PRESENT;
+        }
+        unsafe {
+            *sample_rate = state.sample_rate;
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_set_sample_rate(
+    this: *mut c_void,
+    sample_rate: AsioSampleRate,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if unsafe { asio_can_sample_rate(this, sample_rate) } != ASE_OK {
+            return ASE_NOT_PRESENT;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let Ok(mut state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        state.sample_rate = sample_rate;
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_get_clock_sources(
+    this: *mut c_void,
+    clocks: *mut AsioClockSource,
+    num_sources: *mut i32,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if clocks.is_null() || num_sources.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let capacity = unsafe { *num_sources };
+        if capacity <= 0 {
+            unsafe {
+                *num_sources = 0;
+            }
+            return ASE_OK;
+        }
+        let label = unsafe { FerricAsioDriver::from_ptr(this) }
+            .and_then(|d| d.state.lock().ok())
+            .map(|s| match s.config.mode {
+                AudioMode::Shared => "WASAPI Shared Clock",
+                AudioMode::Exclusive => "WASAPI Exclusive Clock",
+            })
+            .unwrap_or("WASAPI Internal Clock");
+
+        let mut source = AsioClockSource {
+            index: 0,
+            associated_channel: -1,
+            associated_group: -1,
+            is_current_source: ASIO_TRUE,
+            name: [0; 32],
+        };
+        write_c_string(&mut source.name, label);
+        unsafe {
+            clocks.write_unaligned(source);
+            *num_sources = 1;
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_set_clock_source(_this: *mut c_void, reference: i32) -> AsioError {
+    ffi_guard(ASE_INVALID_PARAMETER, || {
+        if reference == 0 {
+            ASE_OK
+        } else {
+            ASE_INVALID_PARAMETER
+        }
+    })
+}
+
+unsafe extern "system" fn asio_get_sample_position(
+    this: *mut c_void,
+    s_pos: *mut AsioSamples,
+    t_stamp: *mut AsioTimeStamp,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if s_pos.is_null() || t_stamp.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        // Lock-free atomic read — safe to invoke directly from the host's real-time audio callback.
+        let pos = driver.telemetry.sample_position.load(Ordering::Acquire);
+        let ts = driver.telemetry.timestamp_ns.load(Ordering::Acquire);
+        unsafe {
+            s_pos.write_unaligned(AsioSamples::from_u64(pos));
+            t_stamp.write_unaligned(AsioTimeStamp::from_u64(ts));
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_get_channel_info(
+    this: *mut c_void,
+    info: *mut AsioChannelInfo,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if info.is_null() {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        let Ok(state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        if !state.initialized {
+            return ASE_NOT_PRESENT;
+        }
+
+        let mut ch = unsafe { info.read_unaligned() };
+        let is_input = ch.is_input != ASIO_FALSE;
+        let max_ch = if is_input {
+            state.num_inputs()
+        } else {
+            state.num_outputs()
+        };
+        if ch.channel < 0 || ch.channel >= max_ch {
+            return ASE_INVALID_PARAMETER;
+        }
+
+        let is_active = state
+            .channels
+            .iter()
+            .any(|c| c.is_input == is_input && c.channel_num == ch.channel);
+        ch.is_active = if is_active { ASIO_TRUE } else { ASIO_FALSE };
+        ch.channel_group = 0;
+        ch.sample_type = to_asio_sample_type(state.config.sample_type);
+
+        let suffix = match (max_ch, ch.channel) {
+            (2, 0) => " (L)",
+            (2, 1) => " (R)",
+            _ => "",
+        };
+        let label = if is_input {
+            format!("Ferric In {}{}", ch.channel + 1, suffix)
+        } else {
+            format!("Ferric Out {}{}", ch.channel + 1, suffix)
+        };
+        write_c_string(&mut ch.name, &label);
+        unsafe {
+            info.write_unaligned(ch);
+        }
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_create_buffers(
+    this: *mut c_void,
+    buffer_infos: *mut AsioBufferInfo,
+    num_channels: i32,
+    buffer_size: i32,
+    callbacks: *mut AsioCallbacks,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        if buffer_infos.is_null() || callbacks.is_null() || num_channels < 0 || buffer_size <= 0 {
+            return ASE_INVALID_PARAMETER;
+        }
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        // Stop any running audio threads before modifying buffer allocations.
+        driver.stop_engine_unlocked();
+
+        let Ok(mut state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        if !state.initialized {
+            return ASE_NOT_PRESENT;
+        }
+        let (min_sz, max_sz, _, _) = state.buffer_bounds();
+        if buffer_size < min_sz || buffer_size > max_sz {
+            state.set_error(format!(
+                "Requested buffer size {buffer_size} out of range [{min_sz}, {max_sz}]"
+            ));
+            return ASE_INVALID_PARAMETER;
+        }
+
+        state.channels.clear();
+        state.buffer_size = buffer_size;
+        state.callbacks = Some(unsafe { callbacks.read_unaligned() });
+
+        if let Some(profile) = &state.render_profile {
+            driver.telemetry.output_latency_frames.store(
+                profile.stream_latency_frames + buffer_size as u32,
+                Ordering::Release,
+            );
+        }
+
+        let bytes_per_buffer = (buffer_size as usize) * state.config.sample_type.bytes_per_sample();
+        let count = num_channels as usize;
+        state.channels.reserve(count);
+
+        for idx in 0..count {
+            let info_ptr = unsafe { buffer_infos.add(idx) };
+            let mut info = unsafe { info_ptr.read_unaligned() };
+            let is_input = info.is_input != ASIO_FALSE;
+            let max_ch = if is_input {
+                state.num_inputs()
+            } else {
+                state.num_outputs()
+            };
+            if info.channel_num < 0 || info.channel_num >= max_ch {
+                state.channels.clear();
+                return ASE_INVALID_PARAMETER;
+            }
+
+            let mut buf0 = vec![0u8; bytes_per_buffer];
+            let mut buf1 = vec![0u8; bytes_per_buffer];
+            info.buffers = [buf0.as_mut_ptr().cast(), buf1.as_mut_ptr().cast()];
+            unsafe {
+                info_ptr.write_unaligned(info);
+            }
+
+            state.channels.push(AllocatedChannel {
+                is_input,
+                channel_num: info.channel_num,
+                double_buffers: [buf0, buf1],
+            });
+        }
+
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_dispose_buffers(this: *mut c_void) -> AsioError {
+    ffi_guard(ASE_INVALID_MODE, || {
+        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+            return ASE_INVALID_PARAMETER;
+        };
+        // Join audio threads before freeing buffers!
+        driver.stop_engine_unlocked();
+
+        let Ok(mut state) = driver.state.lock() else {
+            return ASE_INVALID_MODE;
+        };
+        state.channels.clear();
+        state.callbacks = None;
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_control_panel(_this: *mut c_void) -> AsioError {
+    ffi_guard(ASE_NOT_PRESENT, || {
+        // Milestone 3 will launch/focus `ferric-panel.exe` out-of-process over IPC.
+        ASE_OK
+    })
+}
+
+unsafe extern "system" fn asio_future(
+    _this: *mut c_void,
+    _selector: i32,
+    _opt: *mut c_void,
+) -> AsioError {
+    ffi_guard(ASE_INVALID_PARAMETER, || ASE_INVALID_PARAMETER)
+}
+
+unsafe extern "system" fn asio_output_ready(_this: *mut c_void) -> AsioError {
+    ffi_guard(ASE_NOT_PRESENT, || ASE_NOT_PRESENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::asio_abi::ASIOST_FLOAT32_LSB;
+    use crate::com::{IID_ICLASS_FACTORY, IClassFactoryVtbl, dll_can_unload_now, dll_get_class_object};
+
+    static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn test_buffer_switch(_idx: i32, _direct: AsioBool) {
+        CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn com_lifecycle_and_live_wasapi_stream_smoke_test() {
+        CALLBACK_COUNT.store(0, Ordering::Relaxed);
+
+        // 1. Obtain IClassFactory via DllGetClassObject
+        let mut factory_raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            dll_get_class_object(&CLSID_FERRIC_AUDIO, &IID_ICLASS_FACTORY, &mut factory_raw)
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!factory_raw.is_null());
+
+        // 2. Create IASIO instance using driver CLSID as IID (Steinberg convention)
+        let factory_vtbl = unsafe { &**(factory_raw as *const *const IClassFactoryVtbl) };
+        let mut driver_raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            (factory_vtbl.create_instance)(
+                factory_raw,
+                std::ptr::null_mut(),
+                &CLSID_FERRIC_AUDIO,
+                &mut driver_raw,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(unsafe { (factory_vtbl.release)(factory_raw) }, 0);
+
+        // 3. Init & probe real Windows WASAPI endpoint
+        let vtbl = unsafe { &**(driver_raw as *const *const IAsioVtbl) };
+        let init_ok = unsafe { (vtbl.init)(driver_raw, std::ptr::null_mut()) };
+
+        let mut name_buf = [0 as c_char; 32];
+        unsafe { (vtbl.get_driver_name)(driver_raw, name_buf.as_mut_ptr()) };
+        let driver_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(driver_name, DRIVER_NAME);
+        assert_eq!(unsafe { (vtbl.get_driver_version)(driver_raw) }, DRIVER_VERSION);
+
+        if init_ok == ASIO_TRUE {
+            let (mut ins, mut outs) = (0, 0);
+            assert_eq!(
+                unsafe { (vtbl.get_channels)(driver_raw, &mut ins, &mut outs) },
+                ASE_OK
+            );
+            assert!(outs >= 1, "expected at least 1 WASAPI output channel");
+
+            let (mut min_s, mut max_s, mut pref_s, mut gran) = (0, 0, 0, 0);
+            assert_eq!(
+                unsafe {
+                    (vtbl.get_buffer_size)(
+                        driver_raw,
+                        &mut min_s,
+                        &mut max_s,
+                        &mut pref_s,
+                        &mut gran,
+                    )
+                },
+                ASE_OK
+            );
+            assert!(min_s > 0 && min_s <= pref_s && pref_s <= max_s);
+
+            let mut rate = 0.0;
+            assert_eq!(unsafe { (vtbl.get_sample_rate)(driver_raw, &mut rate) }, ASE_OK);
+            assert!(rate >= 44_100.0);
+            assert_eq!(unsafe { (vtbl.can_sample_rate)(driver_raw, rate) }, ASE_OK);
+
+            let mut ch_info = AsioChannelInfo {
+                channel: 0,
+                is_input: ASIO_FALSE,
+                is_active: ASIO_FALSE,
+                channel_group: 0,
+                sample_type: 0,
+                name: [0; 32],
+            };
+            assert_eq!(unsafe { (vtbl.get_channel_info)(driver_raw, &mut ch_info) }, ASE_OK);
+            let st = ch_info.sample_type;
+            assert_eq!(st, ASIOST_FLOAT32_LSB);
+
+            let out_ch = outs.min(2) as usize;
+            let mut buffers: Vec<AsioBufferInfo> = (0..out_ch)
+                .map(|c| AsioBufferInfo {
+                    is_input: ASIO_FALSE,
+                    channel_num: c as i32,
+                    buffers: [std::ptr::null_mut(); 2],
+                })
+                .collect();
+            let mut callbacks = AsioCallbacks {
+                buffer_switch: Some(test_buffer_switch),
+                sample_rate_did_change: None,
+                asio_message: None,
+                buffer_switch_time_info: None,
+            };
+            assert_eq!(
+                unsafe {
+                    (vtbl.create_buffers)(
+                        driver_raw,
+                        buffers.as_mut_ptr(),
+                        buffers.len() as i32,
+                        pref_s,
+                        &mut callbacks,
+                    )
+                },
+                ASE_OK
+            );
+
+            let start_err = unsafe { (vtbl.start)(driver_raw) };
+            if start_err == ASE_OK {
+                let t0 = std::time::Instant::now();
+                // Stream silently for ~100ms to confirm live WASAPI event callbacks fire!
+                std::thread::sleep(Duration::from_millis(100));
+
+                let (mut in_lat, mut out_lat) = (0, 0);
+                assert_eq!(
+                    unsafe { (vtbl.get_latencies)(driver_raw, &mut in_lat, &mut out_lat) },
+                    ASE_OK
+                );
+                assert!(out_lat > 0, "expected honest non-zero output latency");
+
+                let (mut s_pos, mut t_stamp) = (AsioSamples::default(), AsioTimeStamp::default());
+                assert_eq!(
+                    unsafe { (vtbl.get_sample_position)(driver_raw, &mut s_pos, &mut t_stamp) },
+                    ASE_OK
+                );
+
+                assert_eq!(unsafe { (vtbl.stop)(driver_raw) }, ASE_OK);
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let cb_count = CALLBACK_COUNT.load(Ordering::Relaxed);
+                let drv = unsafe { &*(driver_raw as *const FerricAsioDriver) };
+                let xruns = drv.telemetry.xruns.load(Ordering::Relaxed);
+                eprintln!(
+                    "Live stream stats: elapsed={elapsed_ms:.1}ms rate={rate} min={min_s} max={max_s} pref={pref_s} gran={gran} in_lat={in_lat} out_lat={out_lat} ({:.2} ms) callbacks={cb_count} samples={} xruns={xruns}",
+                    (out_lat as f64) * 1000.0 / rate,
+                    s_pos.to_u64()
+                );
+                assert!(
+                    cb_count > 0,
+                    "expected at least one real WASAPI bufferSwitch callback during 100ms stream"
+                );
+                assert!(s_pos.to_u64() > 0, "expected advancing sample position");
+            } else {
+                let mut err_buf = [0 as c_char; 124];
+                unsafe { (vtbl.get_error_message)(driver_raw, err_buf.as_mut_ptr()) };
+                let err_str = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                if err_str.contains("AUDCLNT_E_DEVICE_IN_USE") {
+                    eprintln!(
+                        "Skipping live WASAPI playback assertion: default device currently locked exclusively by another app ({err_str})"
+                    );
+                } else {
+                    panic!(
+                        "IASIO::start() failed with code {start_err}: {err_str} (rate={rate}, min={min_s}, max={max_s}, pref={pref_s}, gran={gran})"
+                    );
+                }
+            }
+            assert_eq!(unsafe { (vtbl.dispose_buffers)(driver_raw) }, ASE_OK);
+        }
+
+        // 4. Release IASIO and verify DllCanUnloadNow returns S_OK
+        assert_eq!(unsafe { (vtbl.release)(driver_raw) }, 0);
+        assert_eq!(dll_can_unload_now(), S_OK);
+    }
+}
