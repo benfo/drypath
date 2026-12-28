@@ -62,10 +62,12 @@ rasio/
   - `drift_compensation`: `bool` (enabled when capture and render devices differ)
   - `auto_release_exclusive`: `bool` (release Exclusive lock when DAW is idle)
   - `auto_release_idle_ms`: `u32` (idle grace period before releasing Exclusive mode; `0` = release on stop only)
+  - `exclusive_fallback_to_shared`: `bool` (opt-in graceful fallback to Shared Mode on `AUDCLNT_E_DEVICE_IN_USE` / `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`)
+  - `host_profiles`: `BTreeMap<String, HostProfileOverride>` (optional per-executable overrides under `[host_profiles."App.exe"]`, matched case-insensitively by `active_host`)
 - **IPC Protocol (Named Pipe: `\\.\pipe\ferric-audio-driver`):**
   - Framed length-prefixed JSON messages over overlapped Named Pipe I/O.
   - Requests: `GetStatus`, `GetConfig`, `ListDevices`, `ApplyConfig(DriverConfig)`, `SubscribeTelemetry(bool)`
-  - Responses/Events: `Status { active_host, streaming, exclusive_released_for_idle, negotiated_mode, sample_rate, actual_period_frames, input_latency_ms, output_latency_ms, xruns }`, `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio }`, `Ack` / `Error(String)`
+  - Responses/Events: `Status { active_host, streaming, exclusive_released_for_idle, negotiated_mode, sample_rate, actual_period_frames, input_latency_ms, output_latency_ms, xruns, fallback_reason, active_profile }`, `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio }`, `Ack` / `Error(String)`
 
 ### 4.2 `crates/driver` (`cdylib` — Windows ASIO COM DLL)
 - **COM Exports & Registry:**
@@ -124,12 +126,13 @@ rasio/
    - [x] `IMMNotificationClient` hot-plug & default-device-change recovery (`kAsioResetRequest`).
    - [x] End-to-end host validation in Melodics (64-bit Windows).
    - [ ] Windows installer script (Inno Setup / WiX) bundling `ferric_audio.dll`, `ferric-panel.exe`, and `regsvr32` registration.
-5. **Milestone 5 — Differentiators & Pro UX (Planned):**
-   - [ ] WASAPI Loopback input (`AUDCLNT_STREAMFLAGS_LOOPBACK`) for recording desktop audio directly into a DAW over ASIO.
-   - [ ] Per-host automatic configuration profiles (keyed by host executable name).
-   - [ ] Opt-in Exclusive → Shared graceful fallback + in-panel Latency Advisor diagnostics.
-   - [ ] Pro telemetry & test tools (live clock-drift ppm, ring fill gauge, latency breakdown, resettable xruns, built-in test tone).
-   - [ ] System tray companion (`tray-icon`) and optional `--tui` mode (`ratatui`).
+5. **Milestone 5 — Differentiators & Progressive UX (In Progress):**
+   - [x] **P1:** Progressive-disclosure panel UX (output-only default stays minimal; `Advanced` drawer for tuning/diagnostics).
+   - [x] **P1:** Opt-in Exclusive → Shared graceful fallback + inline Latency Advisor diagnostics.
+   - [x] **P1:** Per-host automatic configuration profiles (keyed by host executable name).
+   - [ ] **P2:** WASAPI Loopback input (`AUDCLNT_STREAMFLAGS_LOOPBACK`) grouped inside the existing Input dropdown, with contextual hints only when selected.
+   - [ ] **P2:** Pro telemetry & test tools in `Advanced` (live clock-drift ppm, ring fill gauge, latency breakdown, resettable xruns, built-in test tone).
+   - [ ] **P3:** System tray companion (`tray-icon`) and optional `--tui` mode (`ratatui`).
 
 ---
 

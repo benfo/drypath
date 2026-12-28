@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ferric_common::config::{config_path, save_config};
+use ferric_common::config::{config_path, load_config, save_config};
 use ferric_common::{
     DriverConfig, DriverStatus, EndpointInfo, IpcClient, IpcResponse, TelemetrySample,
     enumerate_endpoints,
@@ -73,6 +73,21 @@ impl PanelBackend {
 
     pub fn try_recv(&self) -> Option<PanelEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    #[cfg(test)]
+    pub fn dummy() -> (Self, Receiver<PanelCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (_event_tx, event_rx) = mpsc::channel();
+        (
+            Self {
+                cmd_tx,
+                event_rx,
+                stop_flag: Arc::new(AtomicBool::new(true)),
+                worker: None,
+            },
+            cmd_rx,
+        )
     }
 }
 
@@ -143,7 +158,15 @@ fn worker_main(
             if let Ok(mut c) = IpcClient::connect(100) {
                 let init_ok = (|| -> Option<(DriverStatus, DriverConfig, Vec<EndpointInfo>)> {
                     let status = c.get_status().ok()?;
-                    let config = c.get_config().ok()?;
+                    let mut config = c.get_config().ok()?;
+                    // If an older ferric_audio.dll is loaded in the host, it won't know about
+                    // `host_profiles`; preserve any saved profiles from config.toml on disk.
+                    if config.host_profiles.is_empty() {
+                        let disk_cfg = load_config();
+                        if !disk_cfg.host_profiles.is_empty() {
+                            config.host_profiles = disk_cfg.host_profiles;
+                        }
+                    }
                     let devices = c
                         .list_devices()
                         .ok()
@@ -193,15 +216,31 @@ fn worker_main(
             }
             Ok(PanelCommand::ApplyConfig(cfg)) => {
                 if let Some(c) = client.as_mut() {
-                    match c.apply_config(cfg) {
+                    match c.apply_config(cfg.clone()) {
                         Ok(()) => {
-                            emit(
-                                &event_tx,
-                                &ctx,
-                                PanelEvent::ApplyResult(Ok(
-                                    "Applied to active driver and saved configuration.".to_string(),
-                                )),
-                            );
+                            let driver_preserved = c
+                                .get_config()
+                                .map(|remote| {
+                                    remote.host_profiles == cfg.host_profiles
+                                        && remote.exclusive_fallback_to_shared
+                                            == cfg.exclusive_fallback_to_shared
+                                })
+                                .unwrap_or(true);
+                            let result = if driver_preserved {
+                                Ok("Applied to active driver and saved configuration.".to_string())
+                            } else {
+                                // An older ferric_audio.dll in the host dropped newer fields when
+                                // saving; rewrite config.toml from the panel so profiles aren't lost.
+                                match save_config(&cfg) {
+                                    Ok(()) => Err(
+                                        "Saved profiles to config.toml, but the running driver DLL is an older build — rebuild release & restart the host app.".to_string()
+                                    ),
+                                    Err(err) => Err(format!(
+                                        "Running driver DLL is outdated and fallback save failed: {err}"
+                                    )),
+                                }
+                            };
+                            emit(&event_tx, &ctx, PanelEvent::ApplyResult(result));
                             if let Ok(status) = c.get_status() {
                                 emit(&event_tx, &ctx, PanelEvent::StatusUpdated(status));
                             }

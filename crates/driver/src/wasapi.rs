@@ -5,7 +5,7 @@ use ferric_common::win_com::{
     CoTaskMemBox, create_device_enumerator, get_device_friendly_name, get_device_id,
 };
 pub use ferric_common::win_com::ComGuard;
-use ferric_common::{AudioMode, DriverConfig, EndpointInfo, SampleType};
+use ferric_common::{AudioMode, DriverConfig, EndpointInfo, ExclusiveFallbackReason, SampleType};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
@@ -37,6 +37,17 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_values(
     0x0010,
     [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
 );
+
+fn classify_exclusive_fallback(err: &windows_core::Error) -> Option<ExclusiveFallbackReason> {
+    let code = err.code();
+    if code == AUDCLNT_E_DEVICE_IN_USE {
+        Some(ExclusiveFallbackReason::DeviceInUse)
+    } else if code == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        Some(ExclusiveFallbackReason::ExclusiveNotAllowed)
+    } else {
+        None
+    }
+}
 
 fn format_wasapi_error(context: &str, err: &windows_core::Error) -> String {
     let code = err.code();
@@ -113,6 +124,7 @@ pub struct ActiveRenderStream {
     pub period_frames: u32,
     pub stream_latency_frames: u32,
     pub mode: AudioMode,
+    pub fallback_reason: Option<ExclusiveFallbackReason>,
 }
 
 impl ActiveRenderStream {
@@ -141,6 +153,7 @@ pub struct ActiveCaptureStream {
     pub period_frames: u32,
     pub stream_latency_frames: u32,
     pub mode: AudioMode,
+    pub fallback_reason: Option<ExclusiveFallbackReason>,
 }
 
 pub fn hns_to_frames(hns: i64, sample_rate: u32) -> u32 {
@@ -497,6 +510,84 @@ struct InitializedClient {
     buffer_frames: u32,
     period_frames: u32,
     stream_latency_frames: u32,
+    actual_mode: AudioMode,
+    fallback_reason: Option<ExclusiveFallbackReason>,
+}
+
+fn initialize_shared_client(
+    device: &IMMDevice,
+    mix_raw: *const WAVEFORMATEX,
+    mix_fmt: WasapiSampleFormat,
+    mix_rate: u32,
+    desired_period_frames: u32,
+    min_required_buffer_frames: Option<u32>,
+) -> Result<(IAudioClient, WasapiSampleFormat, u32, u32), String> {
+    let mut client = activate_audio_client(device)?;
+    let mut initialized_ac3 = false;
+    let mut chosen_period = desired_period_frames;
+
+    if let Ok(ac3) = client.cast::<IAudioClient3>() {
+        let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
+        if unsafe {
+            ac3.GetSharedModeEnginePeriod(
+                mix_raw,
+                &mut def_f,
+                &mut fund_f,
+                &mut min_f,
+                &mut max_f,
+            )
+        }
+        .is_ok()
+            && min_f > 0
+        {
+            chosen_period =
+                align_period_frames(desired_period_frames, min_f, max_f, fund_f.max(1));
+            if unsafe {
+                ac3.InitializeSharedAudioStream(
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    chosen_period,
+                    mix_raw,
+                    None,
+                )
+            }
+            .is_ok()
+            {
+                let buf_ok = min_required_buffer_frames.is_none_or(|min_buf| {
+                    unsafe { client.GetBufferSize() }
+                        .map(|b| b >= min_buf)
+                        .unwrap_or(false)
+                });
+                if buf_ok {
+                    initialized_ac3 = true;
+                }
+            }
+        }
+    }
+
+    if !initialized_ac3 {
+        // Re-activate fresh client in case InitializeSharedAudioStream failed partially
+        // or yielded a buffer smaller than `min_required_buffer_frames` during fallback.
+        client = activate_audio_client(device)?;
+        let mut def_hns = 0i64;
+        let _ = unsafe { client.GetDevicePeriod(Some(&mut def_hns), None) };
+        chosen_period = hns_to_frames(def_hns, mix_rate).max(64);
+        let requested_buf_hns = min_required_buffer_frames
+            .map(|f| frames_to_hns(f.saturating_mul(2), mix_rate))
+            .unwrap_or(0);
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                requested_buf_hns,
+                0,
+                mix_raw,
+                None,
+            )
+        }
+        .map_err(|e| format_wasapi_error("IAudioClient::Initialize(Shared) failed", &e))?;
+    }
+
+    Ok((client, mix_fmt, mix_rate, chosen_period))
 }
 
 fn initialize_client_common(
@@ -505,6 +596,7 @@ fn initialize_client_common(
     requested_sample_rate: u32,
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
+    allow_exclusive_fallback: bool,
 ) -> Result<InitializedClient, String> {
     let mut client = activate_audio_client(device)?;
     let mix_raw = unsafe { client.GetMixFormat() }
@@ -512,130 +604,107 @@ fn initialize_client_common(
     let _mix_guard = CoTaskMemBox(mix_raw);
     let (mix_fmt, channels, mix_rate) = parse_wave_format(mix_raw)?;
 
-    let (actual_format, actual_rate, period_frames) = match mode {
-        AudioMode::Shared => {
-            let mut initialized_ac3 = false;
-            let mut chosen_period = desired_period_frames;
-
-            if let Ok(ac3) = client.cast::<IAudioClient3>() {
-                let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
-                if unsafe {
-                    ac3.GetSharedModeEnginePeriod(
-                        mix_raw,
-                        &mut def_f,
-                        &mut fund_f,
-                        &mut min_f,
-                        &mut max_f,
-                    )
-                }
-                .is_ok()
-                    && min_f > 0
-                {
-                    chosen_period =
-                        align_period_frames(desired_period_frames, min_f, max_f, fund_f.max(1));
-                    if unsafe {
-                        ac3.InitializeSharedAudioStream(
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            chosen_period,
-                            mix_raw,
-                            None,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        initialized_ac3 = true;
-                    }
-                }
+    let (client, actual_format, actual_rate, period_frames, actual_mode, fallback_reason) =
+        match mode {
+            AudioMode::Shared => {
+                drop(client);
+                let (c, fmt, rate, period) = initialize_shared_client(
+                    device,
+                    mix_raw,
+                    mix_fmt,
+                    mix_rate,
+                    desired_period_frames,
+                    None,
+                )?;
+                (c, fmt, rate, period, AudioMode::Shared, None)
             }
+            AudioMode::Exclusive => {
+                let (wfx, wasapi_fmt) = negotiate_exclusive_format(
+                    &client,
+                    requested_sample_rate,
+                    channels,
+                    preferred_sample_type,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "Exclusive mode does not support {requested_sample_rate} Hz / {channels} ch"
+                    )
+                })?;
 
-            if !initialized_ac3 {
-                // Re-activate fresh client in case InitializeSharedAudioStream failed partially.
-                client = activate_audio_client(device)?;
-                let mut def_hns = 0i64;
-                let _ = unsafe { client.GetDevicePeriod(Some(&mut def_hns), None) };
-                chosen_period = hns_to_frames(def_hns, mix_rate).max(64);
-                unsafe {
+                let mut min_hns = 0i64;
+                unsafe { client.GetDevicePeriod(None, Some(&mut min_hns)) }
+                    .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
+                let req_hns =
+                    frames_to_hns(desired_period_frames, requested_sample_rate).max(min_hns);
+
+                let init_res = unsafe {
                     client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_SHAREMODE_EXCLUSIVE,
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        0,
-                        0,
-                        mix_raw,
+                        req_hns,
+                        req_hns,
+                        &wfx.Format as *const WAVEFORMATEX,
                         None,
                     )
-                }
-                .map_err(|e| format_wasapi_error("IAudioClient::Initialize(Shared) failed", &e))?;
-            }
+                };
 
-            (mix_fmt, mix_rate, chosen_period)
-        }
-        AudioMode::Exclusive => {
-            let (wfx, wasapi_fmt) = negotiate_exclusive_format(
-                &client,
-                requested_sample_rate,
-                channels,
-                preferred_sample_type,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "Exclusive mode does not support {requested_sample_rate} Hz / {channels} ch"
-                )
-            })?;
+                let exclusive_result: Result<(IAudioClient, u32), windows_core::Error> =
+                    match init_res {
+                        Ok(()) => unsafe { client.GetBufferSize() }.map(|b| (client, b)),
+                        Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                            let aligned_frames = unsafe { client.GetBufferSize() }.map_err(|e2| {
+                                format!("GetBufferSize after alignment error failed: {e2}")
+                            })?;
+                            let aligned_hns = frames_to_hns(aligned_frames, requested_sample_rate);
+                            // Microsoft WASAPI spec requires re-activating a fresh IAudioClient before retry.
+                            client = activate_audio_client(device)?;
+                            unsafe {
+                                client.Initialize(
+                                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    aligned_hns,
+                                    aligned_hns,
+                                    &wfx.Format as *const WAVEFORMATEX,
+                                    None,
+                                )
+                            }
+                            .map(|()| (client, aligned_frames))
+                        }
+                        Err(e) => Err(e),
+                    };
 
-            let mut min_hns = 0i64;
-            unsafe { client.GetDevicePeriod(None, Some(&mut min_hns)) }
-                .map_err(|e| format!("GetDevicePeriod failed: {e}"))?;
-            let req_hns = frames_to_hns(desired_period_frames, requested_sample_rate).max(min_hns);
-
-            let init_res = unsafe {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    req_hns,
-                    req_hns,
-                    &wfx.Format as *const WAVEFORMATEX,
-                    None,
-                )
-            };
-
-            let actual_period = match init_res {
-                Ok(()) => unsafe { client.GetBufferSize() }
-                    .map_err(|e| format!("GetBufferSize failed: {e}"))?,
-                Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-                    let aligned_frames = unsafe { client.GetBufferSize() }
-                        .map_err(|e| format!("GetBufferSize after alignment error failed: {e}"))?;
-                    let aligned_hns = frames_to_hns(aligned_frames, requested_sample_rate);
-                    // Microsoft WASAPI spec requires re-activating a fresh IAudioClient before retry.
-                    client = activate_audio_client(device)?;
-                    unsafe {
-                        client.Initialize(
-                            AUDCLNT_SHAREMODE_EXCLUSIVE,
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            aligned_hns,
-                            aligned_hns,
-                            &wfx.Format as *const WAVEFORMATEX,
-                            None,
-                        )
+                match exclusive_result {
+                    Ok((excl_client, actual_period)) => (
+                        excl_client,
+                        wasapi_fmt,
+                        requested_sample_rate,
+                        actual_period,
+                        AudioMode::Exclusive,
+                        None,
+                    ),
+                    Err(err) => {
+                        if allow_exclusive_fallback
+                            && let Some(reason) = classify_exclusive_fallback(&err)
+                        {
+                            let (c, fmt, rate, period) = initialize_shared_client(
+                                device,
+                                mix_raw,
+                                mix_fmt,
+                                mix_rate,
+                                desired_period_frames,
+                                Some(desired_period_frames),
+                            )?;
+                            (c, fmt, rate, period, AudioMode::Shared, Some(reason))
+                        } else {
+                            return Err(format_wasapi_error(
+                                "IAudioClient::Initialize(Exclusive) failed",
+                                &err,
+                            ));
+                        }
                     }
-                    .map_err(|e2| {
-                        format_wasapi_error(
-                            &format!("IAudioClient::Initialize(Exclusive, aligned={aligned_frames}) failed"),
-                            &e2,
-                        )
-                    })?;
-                    aligned_frames
                 }
-                Err(e) => {
-                    return Err(format_wasapi_error(
-                        "IAudioClient::Initialize(Exclusive) failed",
-                        &e,
-                    ));
-                }
-            };
-
-            (wasapi_fmt, requested_sample_rate, actual_period)
-        }
-    };
+            }
+        };
 
     let event = OwnedHandle::new_event(false)?;
     unsafe { client.SetEventHandle(event.raw()) }
@@ -655,6 +724,8 @@ fn initialize_client_common(
         buffer_frames,
         period_frames,
         stream_latency_frames,
+        actual_mode,
+        fallback_reason,
     })
 }
 
@@ -665,6 +736,7 @@ pub fn open_render_stream(
     requested_sample_rate: u32,
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
+    allow_exclusive_fallback: bool,
 ) -> Result<ActiveRenderStream, String> {
     let enumerator = create_device_enumerator()?;
     let device = resolve_device(&enumerator, eRender, device_id)?;
@@ -674,6 +746,7 @@ pub fn open_render_stream(
         requested_sample_rate,
         desired_period_frames,
         preferred_sample_type,
+        allow_exclusive_fallback,
     )?;
 
     let render_client: IAudioRenderClient = unsafe { init.audio_client.GetService() }
@@ -700,7 +773,8 @@ pub fn open_render_stream(
         buffer_frames: init.buffer_frames,
         period_frames: init.period_frames,
         stream_latency_frames: init.stream_latency_frames,
-        mode,
+        mode: init.actual_mode,
+        fallback_reason: init.fallback_reason,
     })
 }
 
@@ -711,6 +785,7 @@ pub fn open_capture_stream(
     requested_sample_rate: u32,
     desired_period_frames: u32,
     preferred_sample_type: SampleType,
+    allow_exclusive_fallback: bool,
 ) -> Result<ActiveCaptureStream, String> {
     let enumerator = create_device_enumerator()?;
     let device = resolve_device(&enumerator, eCapture, device_id)?;
@@ -720,6 +795,7 @@ pub fn open_capture_stream(
         requested_sample_rate,
         desired_period_frames,
         preferred_sample_type,
+        allow_exclusive_fallback,
     )?;
 
     let capture_client: IAudioCaptureClient = unsafe { init.audio_client.GetService() }
@@ -735,7 +811,8 @@ pub fn open_capture_stream(
         buffer_frames: init.buffer_frames,
         period_frames: init.period_frames,
         stream_latency_frames: init.stream_latency_frames,
-        mode,
+        mode: init.actual_mode,
+        fallback_reason: init.fallback_reason,
     })
 }
 
@@ -755,6 +832,24 @@ mod tests {
     fn hns_frame_conversions() {
         assert_eq!(frames_to_hns(480, 48_000), 100_000);
         assert_eq!(hns_to_frames(100_000, 48_000), 480);
+    }
+
+    #[test]
+    fn exclusive_fallback_error_classification() {
+        let in_use = windows_core::Error::from_hresult(AUDCLNT_E_DEVICE_IN_USE);
+        assert_eq!(
+            classify_exclusive_fallback(&in_use),
+            Some(ExclusiveFallbackReason::DeviceInUse)
+        );
+
+        let disallowed = windows_core::Error::from_hresult(AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED);
+        assert_eq!(
+            classify_exclusive_fallback(&disallowed),
+            Some(ExclusiveFallbackReason::ExclusiveNotAllowed)
+        );
+
+        let invalidated = windows_core::Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED);
+        assert_eq!(classify_exclusive_fallback(&invalidated), None);
     }
 
     #[test]

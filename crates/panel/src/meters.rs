@@ -93,7 +93,7 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
             egui::Label::new(egui::RichText::new(label).strong().color(label_color)),
         );
 
-        let desired_width = (ui.available_width() - 66.0).max(120.0);
+        let desired_width = (ui.available_width() - 72.0).max(100.0);
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(desired_width, 11.0), egui::Sense::hover());
 
@@ -164,7 +164,7 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
             (format!("{:.1} dB", state.display_db()), p.fg_secondary)
         };
         ui.add_sized(
-            [56.0, 16.0],
+            [62.0, 16.0],
             egui::Label::new(
                 egui::RichText::new(db_text)
                     .monospace()

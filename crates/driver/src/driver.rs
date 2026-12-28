@@ -47,7 +47,16 @@ struct AllocatedChannel {
 struct DriverState {
     initialized: bool,
     sys_handle: usize,
+    host_name: Option<String>,
+    /// Complete persisted configuration including all per-host profiles (`config.toml`).
+    stored_config: DriverConfig,
+    /// Effective configuration resolved for `host_name` (global defaults + matching profile).
     config: DriverConfig,
+    /// Name of the active per-host profile key in `stored_config.host_profiles`, if matched.
+    active_profile: Option<String>,
+    /// Set when `ApplyConfig` changed the effective config while streaming, so `stop()` /
+    /// `disposeBuffers()` refreshes WASAPI device profiles before the host recreates buffers.
+    profile_needs_refresh: bool,
     render_profile: Option<DeviceProfile>,
     capture_profile: Option<DeviceProfile>,
     sample_rate: f64,
@@ -60,13 +69,19 @@ struct DriverState {
 
 impl DriverState {
     fn new() -> Self {
-        let config = load_config();
+        let host_name = current_host_process_name();
+        let stored_config = load_config();
+        let (config, active_profile) = stored_config.resolve_for_host(host_name.as_deref());
         let sample_rate = config.sample_rate as f64;
         let buffer_size = config.buffer_frames as i32;
         Self {
             initialized: false,
             sys_handle: 0,
+            host_name,
+            stored_config,
             config,
+            active_profile,
+            profile_needs_refresh: false,
             render_profile: None,
             capture_profile: None,
             sample_rate,
@@ -249,8 +264,11 @@ impl IpcHandler for DriverIpcHandler {
             .telemetry
             .exclusive_released_for_idle
             .load(Ordering::Acquire);
+        let runtime_mode = self.telemetry.runtime_mode();
+        let fallback_reason = self.telemetry.fallback_reason();
+        let runtime_rate = self.telemetry.active_sample_rate.load(Ordering::Acquire);
 
-        let (negotiated_mode, sample_rate, fallback_period) = self
+        let (profile_mode, state_rate, fallback_period, active_profile) = self
             .state
             .lock()
             .map(|s| {
@@ -261,10 +279,16 @@ impl IpcHandler for DriverIpcHandler {
                     .unwrap_or(s.config.mode);
                 let rate = s.sample_rate.round().max(1.0) as u32;
                 let period = s.buffer_size.max(0) as u32;
-                (mode, rate, period)
+                (mode, rate, period, s.active_profile.clone())
             })
-            .unwrap_or((AudioMode::Shared, 48_000, 128));
+            .unwrap_or((AudioMode::Shared, 48_000, 128, None));
 
+        let negotiated_mode = runtime_mode.unwrap_or(profile_mode);
+        let sample_rate = if runtime_rate > 0 {
+            runtime_rate
+        } else {
+            state_rate
+        };
         let actual_period_frames = if actual_period > 0 {
             actual_period
         } else {
@@ -282,13 +306,15 @@ impl IpcHandler for DriverIpcHandler {
             output_latency_ms: (out_lat_frames as f32) * 1000.0 / rate_f,
             xruns,
             exclusive_released_for_idle,
+            fallback_reason,
+            active_profile,
         }
     }
 
     fn get_config(&self) -> DriverConfig {
         self.state
             .lock()
-            .map(|s| s.config.clone())
+            .map(|s| s.stored_config.clone())
             .unwrap_or_else(|_| load_config())
     }
 
@@ -296,64 +322,37 @@ impl IpcHandler for DriverIpcHandler {
         enumerate_endpoints()
     }
 
-    fn apply_config(&self, config: DriverConfig) -> Result<(), String> {
-        save_config_to(&self.config_save_path, &config)
+    fn apply_config(&self, stored_config: DriverConfig) -> Result<(), String> {
+        save_config_to(&self.config_save_path, &stored_config)
             .map_err(|err| format!("Failed to save config: {err}"))?;
 
-        let (asio_message_cb, is_streaming) = {
+        let (effective_config, active_profile) =
+            stored_config.resolve_for_host(self.host_name.as_deref());
+
+        let (asio_message_cb, is_streaming, effective_changed) = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| "Driver state lock poisoned".to_string())?;
-            state.config = config.clone();
+            let changed = state.config != effective_config;
+            state.stored_config = stored_config;
+            state.config = effective_config.clone();
+            state.active_profile = active_profile;
             let cb = state.callbacks.and_then(|c| c.asio_message);
             let streaming = state.engine.is_some();
-            (cb, streaming)
+            if changed && streaming {
+                state.profile_needs_refresh = true;
+            }
+            (cb, streaming, changed)
         };
+
+        if !effective_changed {
+            return Ok(());
+        }
 
         // If not currently streaming, refresh device profiles immediately so status reflects changes.
         if !is_streaming {
-            let render_res = probe_render_device(&config);
-            let capture_res = probe_capture_device(&config);
-            if let Ok(mut state) = self.state.lock() {
-                if let Ok(profile) = render_res {
-                    state.sample_rate = profile.sample_rate as f64;
-                    state.buffer_size = profile.preferred_period_frames as i32;
-                    self.telemetry
-                        .actual_period_frames
-                        .store(profile.preferred_period_frames, Ordering::Release);
-                    self.telemetry.output_latency_frames.store(
-                        profile.stream_latency_frames + profile.preferred_period_frames,
-                        Ordering::Release,
-                    );
-                    state.render_profile = Some(profile);
-                }
-                match capture_res {
-                    Ok(Some(cap)) => {
-                        let asio_frames = state.buffer_size.max(1) as u32;
-                        self.telemetry.input_latency_frames.store(
-                            expected_input_latency_frames(&config, asio_frames, &cap),
-                            Ordering::Release,
-                        );
-                        state.capture_profile = Some(cap);
-                    }
-                    Ok(None) | Err(_) => {
-                        self.telemetry.input_latency_frames.store(0, Ordering::Release);
-                        state.capture_profile = None;
-                    }
-                }
-            }
-        }
-
-        // Update hot-plug watcher endpoints outside `state` lock.
-        if let Ok(state) = self.state.lock() {
-            let watched = state.watched_endpoints();
-            drop(state);
-            if let Ok(hp) = self.hotplug.lock()
-                && let Some(watcher) = hp.as_ref()
-            {
-                watcher.update_endpoints(watched);
-            }
+            refresh_profiles_unlocked(&self.state, &self.telemetry, &self.hotplug);
         }
 
         // Request an ASIO reset from the host DAW OUTSIDE the mutex so it can safely re-init us.
@@ -370,6 +369,64 @@ impl IpcHandler for DriverIpcHandler {
             peak_out: self.telemetry.peak_out(),
             ring_fill_ratio: self.telemetry.ring_fill_ratio(),
         }
+    }
+}
+
+fn refresh_profiles_unlocked(
+    state_lock: &Arc<Mutex<DriverState>>,
+    telemetry: &Arc<SharedTelemetry>,
+    hotplug: &Arc<Mutex<Option<HotplugWatcher>>>,
+) {
+    let effective_config = match state_lock.lock() {
+        Ok(s) => s.config.clone(),
+        Err(_) => return,
+    };
+
+    telemetry.set_runtime_mode(None);
+    telemetry.set_fallback_reason(None);
+    telemetry.active_sample_rate.store(0, Ordering::Release);
+
+    let render_res = probe_render_device(&effective_config);
+    let capture_res = probe_capture_device(&effective_config);
+
+    let watched = {
+        let Ok(mut state) = state_lock.lock() else {
+            return;
+        };
+        state.profile_needs_refresh = false;
+        if let Ok(profile) = render_res {
+            state.sample_rate = profile.sample_rate as f64;
+            state.buffer_size = profile.preferred_period_frames as i32;
+            telemetry
+                .actual_period_frames
+                .store(profile.preferred_period_frames, Ordering::Release);
+            telemetry.output_latency_frames.store(
+                profile.stream_latency_frames + profile.preferred_period_frames,
+                Ordering::Release,
+            );
+            state.render_profile = Some(profile);
+        }
+        match capture_res {
+            Ok(Some(cap)) => {
+                let asio_frames = state.buffer_size.max(1) as u32;
+                telemetry.input_latency_frames.store(
+                    expected_input_latency_frames(&effective_config, asio_frames, &cap),
+                    Ordering::Release,
+                );
+                state.capture_profile = Some(cap);
+            }
+            Ok(None) | Err(_) => {
+                telemetry.input_latency_frames.store(0, Ordering::Release);
+                state.capture_profile = None;
+            }
+        }
+        state.watched_endpoints()
+    };
+
+    if let Ok(hp) = hotplug.lock()
+        && let Some(watcher) = hp.as_ref()
+    {
+        watcher.update_endpoints(watched);
     }
 }
 
@@ -507,7 +564,8 @@ impl FerricAsioDriver {
     }
 
     /// Stops any running audio engine without holding `self.state` during thread join
-    /// (prevents deadlock if the host's `bufferSwitch` calls back into `IASIO`).
+    /// (prevents deadlock if the host's `bufferSwitch` calls back into `IASIO`), then
+    /// refreshes WASAPI device profiles if a live `ApplyConfig` updated the active config.
     fn stop_engine_unlocked(&self) {
         let engine = self
             .state
@@ -516,6 +574,14 @@ impl FerricAsioDriver {
             .and_then(|mut state| state.engine.take());
         if let Some(mut eng) = engine {
             eng.stop();
+        }
+        let needs_refresh = self
+            .state
+            .lock()
+            .map(|s| s.profile_needs_refresh)
+            .unwrap_or(false);
+        if needs_refresh {
+            refresh_profiles_unlocked(&self.state, &self.telemetry, &self.hotplug);
         }
     }
 }
@@ -583,14 +649,29 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
         };
         driver.stop_engine_unlocked();
 
-        let config = load_config();
+        let host_name = driver
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.host_name.clone())
+            .or_else(current_host_process_name);
+        let stored_config = load_config();
+        let (config, active_profile) = stored_config.resolve_for_host(host_name.as_deref());
         let render_res = probe_render_device(&config);
         let capture_res = probe_capture_device(&config);
+
+        driver.telemetry.set_runtime_mode(None);
+        driver.telemetry.set_fallback_reason(None);
+        driver.telemetry.active_sample_rate.store(0, Ordering::Release);
 
         let Ok(mut state) = driver.state.lock() else {
             return ASIO_FALSE;
         };
+        state.host_name = host_name;
+        state.stored_config = stored_config;
         state.config = config;
+        state.active_profile = active_profile;
+        state.profile_needs_refresh = false;
         state.sys_handle = sys_handle as usize;
 
         match render_res {
@@ -737,6 +818,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
                 drift_compensation: state.config.drift_compensation,
                 auto_release_exclusive: state.config.auto_release_exclusive,
                 auto_release_idle_ms: state.config.auto_release_idle_ms,
+                exclusive_fallback_to_shared: state.config.exclusive_fallback_to_shared,
                 bindings,
                 callbacks,
                 telemetry: Arc::clone(&driver.telemetry),
@@ -1445,6 +1527,90 @@ mod tests {
 
         let loaded = ferric_common::config::load_config_from(&temp_cfg).expect("reload saved TOML");
         assert_eq!(loaded, desired);
+
+        let _ = std::fs::remove_file(&temp_cfg);
+    }
+
+    #[test]
+    fn ipc_apply_config_resolves_per_host_profile() {
+        let temp_cfg = std::env::temp_dir().join(format!(
+            "ferric-driver-profile-test-{}.toml",
+            std::process::id()
+        ));
+
+        let state = Arc::new(Mutex::new(DriverState::new()));
+        let handler = DriverIpcHandler {
+            state: Arc::clone(&state),
+            telemetry: Arc::new(SharedTelemetry::default()),
+            hotplug: Arc::new(Mutex::new(None)),
+            host_name: Some("Melodics.exe".to_string()),
+            config_save_path: temp_cfg.clone(),
+        };
+
+        let mut stored = DriverConfig {
+            mode: AudioMode::Shared,
+            buffer_frames: 256,
+            input_device_id: Some("mic-global".to_string()),
+            ..Default::default()
+        };
+        stored.host_profiles.insert(
+            "melodics.exe".to_string(),
+            ferric_common::HostProfileOverride {
+                mode: Some(AudioMode::Exclusive),
+                buffer_frames: Some(64),
+                input_device_id: Some("none".to_string()),
+                exclusive_fallback_to_shared: Some(true),
+                ..Default::default()
+            },
+        );
+
+        handler
+            .apply_config(stored.clone())
+            .expect("apply_config with host profile should succeed");
+
+        // `get_config` returns full persisted config including host_profiles.
+        assert_eq!(handler.get_config(), stored);
+        // Active driver state resolved the Melodics profile overrides.
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.active_profile.as_deref(), Some("melodics.exe"));
+            assert_eq!(s.config.mode, AudioMode::Exclusive);
+            assert_eq!(s.config.buffer_frames, 64);
+            assert_eq!(s.config.input_device_id, None);
+            assert!(s.config.exclusive_fallback_to_shared);
+        }
+        // Status reports the active profile name.
+        let status = handler.get_status();
+        assert_eq!(status.active_profile.as_deref(), Some("melodics.exe"));
+
+        // Editing an unrelated host's profile persists config.toml without resetting Melodics.
+        RESET_REQUEST_COUNT.store(0, Ordering::Relaxed);
+        state.lock().unwrap().callbacks = Some(AsioCallbacks {
+            buffer_switch: Some(test_buffer_switch),
+            sample_rate_did_change: None,
+            asio_message: Some(test_asio_message),
+            buffer_switch_time_info: None,
+        });
+        let mut with_other_host = stored.clone();
+        with_other_host.host_profiles.insert(
+            "REAPER.exe".to_string(),
+            ferric_common::HostProfileOverride {
+                buffer_frames: Some(512),
+                ..Default::default()
+            },
+        );
+        handler
+            .apply_config(with_other_host.clone())
+            .expect("apply_config for unrelated host should succeed");
+        assert_eq!(
+            RESET_REQUEST_COUNT.load(Ordering::Relaxed),
+            0,
+            "editing an unrelated host profile should not disrupt the active host"
+        );
+        assert_eq!(
+            ferric_common::config::load_config_from(&temp_cfg).expect("reload"),
+            with_other_host
+        );
 
         let _ = std::fs::remove_file(&temp_cfg);
     }

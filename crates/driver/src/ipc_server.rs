@@ -545,6 +545,8 @@ mod tests {
                 output_latency_ms: 4.0,
                 xruns: 1,
                 exclusive_released_for_idle: false,
+                fallback_reason: None,
+                active_profile: None,
             }
         }
 
@@ -559,6 +561,7 @@ mod tests {
                 direction: EndpointDirection::Output,
                 is_default: true,
                 channels: 2,
+                sample_rate: Some(48_000),
                 min_period_frames: Some(128),
                 default_period_frames: Some(480),
                 max_period_frames: Some(480),

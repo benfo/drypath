@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{CONFIG_DIR_NAME, CONFIG_FILE_NAME};
+
+/// Sentinel value in [`HostProfileOverride::input_device_id`] to explicitly disable input for a host.
+pub const OVERRIDE_NONE_SENTINEL: &str = "none";
+/// Sentinel value in [`HostProfileOverride::output_device_id`] to explicitly select the Windows default output.
+pub const OVERRIDE_DEFAULT_SENTINEL: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioMode {
@@ -33,6 +39,180 @@ impl SampleType {
     }
 }
 
+/// Optional per-host executable overrides stored under `[host_profiles."AppName.exe"]` in `config.toml`.
+/// Any omitted (`None`) field inherits from the global top-level [`DriverConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostProfileOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AudioMode>,
+    /// Override capture endpoint ID. Use `"none"` (or `""`) to explicitly disable input for this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_device_id: Option<String>,
+    /// Override playback endpoint ID. Use `"default"` (or `""`) to explicitly select System Default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_type: Option<SampleType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_compensation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_release_exclusive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_release_idle_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_fallback_to_shared: Option<bool>,
+}
+
+impl HostProfileOverride {
+    /// Creates an initial profile override capturing the core performance settings (mode, buffer,
+    /// and input setup) while inheriting output device and advanced defaults from global config.
+    pub fn from_core_settings(effective: &DriverConfig) -> Self {
+        Self {
+            mode: Some(effective.mode),
+            input_device_id: Some(encode_input_override(effective.input_device_id.as_deref())),
+            buffer_frames: Some(effective.buffer_frames),
+            ..Self::default()
+        }
+    }
+
+    /// Applies any present (`Some`) override fields onto `target`.
+    pub fn apply_to(&self, target: &mut DriverConfig) {
+        if let Some(mode) = self.mode {
+            target.mode = mode;
+        }
+        if let Some(ref input_id) = self.input_device_id {
+            target.input_device_id = decode_input_override(input_id);
+        }
+        if let Some(ref output_id) = self.output_device_id {
+            target.output_device_id = decode_output_override(output_id);
+        }
+        if let Some(rate) = self.sample_rate {
+            target.sample_rate = rate;
+        }
+        if let Some(frames) = self.buffer_frames {
+            target.buffer_frames = frames;
+        }
+        if let Some(sample_type) = self.sample_type {
+            target.sample_type = sample_type;
+        }
+        if let Some(drift) = self.drift_compensation {
+            target.drift_compensation = drift;
+        }
+        if let Some(auto_release) = self.auto_release_exclusive {
+            target.auto_release_exclusive = auto_release;
+        }
+        if let Some(idle_ms) = self.auto_release_idle_ms {
+            target.auto_release_idle_ms = idle_ms;
+        }
+        if let Some(fallback) = self.exclusive_fallback_to_shared {
+            target.exclusive_fallback_to_shared = fallback;
+        }
+    }
+
+    /// Updates an override from a full effective configuration compared against `global`.
+    /// Fields that differ from `global` are overridden; fields already pinned in `existing`
+    /// remain pinned at their new effective value; unpinned fields matching `global` continue
+    /// to inherit dynamically.
+    pub fn from_effective(
+        global: &DriverConfig,
+        existing: Option<&Self>,
+        effective: &DriverConfig,
+    ) -> Self {
+        let prev = existing.cloned().unwrap_or_default();
+
+        let pick = |was_set: bool, differs: bool| was_set || differs;
+
+        Self {
+            mode: pick(prev.mode.is_some(), effective.mode != global.mode).then_some(effective.mode),
+            input_device_id: pick(
+                prev.input_device_id.is_some(),
+                effective.input_device_id != global.input_device_id,
+            )
+            .then(|| encode_input_override(effective.input_device_id.as_deref())),
+            output_device_id: pick(
+                prev.output_device_id.is_some(),
+                effective.output_device_id != global.output_device_id,
+            )
+            .then(|| encode_output_override(effective.output_device_id.as_deref())),
+            sample_rate: pick(
+                prev.sample_rate.is_some(),
+                effective.sample_rate != global.sample_rate,
+            )
+            .then_some(effective.sample_rate),
+            buffer_frames: pick(
+                prev.buffer_frames.is_some(),
+                effective.buffer_frames != global.buffer_frames,
+            )
+            .then_some(effective.buffer_frames),
+            sample_type: pick(
+                prev.sample_type.is_some(),
+                effective.sample_type != global.sample_type,
+            )
+            .then_some(effective.sample_type),
+            drift_compensation: pick(
+                prev.drift_compensation.is_some(),
+                effective.drift_compensation != global.drift_compensation,
+            )
+            .then_some(effective.drift_compensation),
+            auto_release_exclusive: pick(
+                prev.auto_release_exclusive.is_some(),
+                effective.auto_release_exclusive != global.auto_release_exclusive,
+            )
+            .then_some(effective.auto_release_exclusive),
+            auto_release_idle_ms: pick(
+                prev.auto_release_idle_ms.is_some(),
+                effective.auto_release_idle_ms != global.auto_release_idle_ms,
+            )
+            .then_some(effective.auto_release_idle_ms),
+            exclusive_fallback_to_shared: pick(
+                prev.exclusive_fallback_to_shared.is_some(),
+                effective.exclusive_fallback_to_shared != global.exclusive_fallback_to_shared,
+            )
+            .then_some(effective.exclusive_fallback_to_shared),
+        }
+    }
+}
+
+fn encode_input_override(id: Option<&str>) -> String {
+    match id {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => OVERRIDE_NONE_SENTINEL.to_string(),
+    }
+}
+
+fn decode_input_override(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(OVERRIDE_NONE_SENTINEL)
+        || trimmed.eq_ignore_ascii_case("disabled")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn encode_output_override(id: Option<&str>) -> String {
+    match id {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => OVERRIDE_DEFAULT_SENTINEL.to_string(),
+    }
+}
+
+fn decode_output_override(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(OVERRIDE_DEFAULT_SENTINEL) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DriverConfig {
@@ -50,6 +230,13 @@ pub struct DriverConfig {
     pub auto_release_exclusive: bool,
     /// Idle grace period (ms) before releasing an inactive Exclusive Mode stream.
     pub auto_release_idle_ms: u32,
+    /// Opt-in graceful fallback from Exclusive Mode to Shared Mode when the device is in use
+    /// (`AUDCLNT_E_DEVICE_IN_USE`) or Exclusive Mode is disabled in Windows Sound Settings
+    /// (`AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`).
+    pub exclusive_fallback_to_shared: bool,
+    /// Optional per-host executable overrides keyed by process filename (e.g., `"Melodics.exe"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_profiles: BTreeMap<String, HostProfileOverride>,
 }
 
 impl Default for DriverConfig {
@@ -64,6 +251,69 @@ impl Default for DriverConfig {
             drift_compensation: true,
             auto_release_exclusive: true,
             auto_release_idle_ms: 15_000,
+            exclusive_fallback_to_shared: false,
+            host_profiles: BTreeMap::new(),
+        }
+    }
+}
+
+impl DriverConfig {
+    /// Finds a matching host profile key case-insensitively (e.g., `"Melodics.exe"`).
+    pub fn find_host_profile(&self, host_exe: &str) -> Option<(&str, &HostProfileOverride)> {
+        let needle = host_exe.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.host_profiles
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(needle))
+            .map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Resolves the effective configuration for `host_exe` by applying any matching per-host
+    /// overrides onto a clone of the global settings. Returns `(effective_config, matched_key)`.
+    pub fn resolve_for_host(&self, host_exe: Option<&str>) -> (DriverConfig, Option<String>) {
+        let mut effective = self.global_only();
+        let Some(host) = host_exe.map(str::trim).filter(|h| !h.is_empty()) else {
+            return (effective, None);
+        };
+        let Some((matched_key, ov)) = self.find_host_profile(host) else {
+            return (effective, None);
+        };
+        ov.apply_to(&mut effective);
+        (effective, Some(matched_key.to_string()))
+    }
+
+    /// Returns a copy of the global settings with `host_profiles` cleared.
+    pub fn global_only(&self) -> DriverConfig {
+        let mut copy = self.clone();
+        copy.host_profiles.clear();
+        copy
+    }
+
+    /// Updates only the global settings fields while preserving `self.host_profiles`.
+    pub fn apply_global_settings(&mut self, settings: &DriverConfig) {
+        self.mode = settings.mode;
+        self.input_device_id = settings.input_device_id.clone();
+        self.output_device_id = settings.output_device_id.clone();
+        self.sample_rate = settings.sample_rate;
+        self.buffer_frames = settings.buffer_frames;
+        self.sample_type = settings.sample_type;
+        self.drift_compensation = settings.drift_compensation;
+        self.auto_release_exclusive = settings.auto_release_exclusive;
+        self.auto_release_idle_ms = settings.auto_release_idle_ms;
+        self.exclusive_fallback_to_shared = settings.exclusive_fallback_to_shared;
+    }
+
+    /// Removes a host profile matching `host_exe` (case-insensitively). Returns `true` if removed.
+    pub fn remove_host_profile(&mut self, host_exe: &str) -> bool {
+        let key = self
+            .find_host_profile(host_exe)
+            .map(|(k, _)| k.to_string());
+        if let Some(k) = key {
+            self.host_profiles.remove(&k).is_some()
+        } else {
+            false
         }
     }
 }
@@ -117,6 +367,17 @@ mod tests {
 
     #[test]
     fn config_round_trip_toml() {
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "Melodics.exe".to_string(),
+            HostProfileOverride {
+                mode: Some(AudioMode::Exclusive),
+                input_device_id: Some("none".to_string()),
+                buffer_frames: Some(128),
+                exclusive_fallback_to_shared: Some(true),
+                ..Default::default()
+            },
+        );
         let cfg = DriverConfig {
             mode: AudioMode::Exclusive,
             input_device_id: Some("endpoint-in-1".to_string()),
@@ -127,6 +388,8 @@ mod tests {
             drift_compensation: false,
             auto_release_exclusive: true,
             auto_release_idle_ms: 1_500,
+            exclusive_fallback_to_shared: true,
+            host_profiles: profiles,
         };
 
         let text = toml::to_string_pretty(&cfg).expect("serialize");
@@ -140,6 +403,70 @@ mod tests {
         assert_eq!(parsed.sample_rate, 96_000);
         assert_eq!(parsed.mode, AudioMode::Shared);
         assert!(parsed.auto_release_exclusive);
+        assert!(!parsed.exclusive_fallback_to_shared);
         assert_eq!(parsed.buffer_frames, 128);
+        assert!(parsed.host_profiles.is_empty());
+    }
+
+    #[test]
+    fn resolve_for_host_merges_case_insensitively_and_handles_sentinels() {
+        let mut cfg = DriverConfig {
+            mode: AudioMode::Shared,
+            input_device_id: Some("{0.0.1}.mic".to_string()),
+            output_device_id: Some("{0.0.0}.dac".to_string()),
+            buffer_frames: 256,
+            ..Default::default()
+        };
+        cfg.host_profiles.insert(
+            "Melodics.exe".to_string(),
+            HostProfileOverride {
+                mode: Some(AudioMode::Exclusive),
+                input_device_id: Some("none".to_string()),
+                output_device_id: Some("default".to_string()),
+                buffer_frames: Some(64),
+                exclusive_fallback_to_shared: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let (resolved, matched) = cfg.resolve_for_host(Some("melodics.exe"));
+        assert_eq!(matched.as_deref(), Some("Melodics.exe"));
+        assert_eq!(resolved.mode, AudioMode::Exclusive);
+        assert_eq!(resolved.input_device_id, None);
+        assert_eq!(resolved.output_device_id, None);
+        assert_eq!(resolved.buffer_frames, 64);
+        assert!(resolved.exclusive_fallback_to_shared);
+        // Unspecified fields inherit from global.
+        assert_eq!(resolved.sample_rate, cfg.sample_rate);
+        assert!(resolved.host_profiles.is_empty());
+
+        let (unmatched, key) = cfg.resolve_for_host(Some("REAPER.exe"));
+        assert!(key.is_none());
+        assert_eq!(unmatched.mode, AudioMode::Shared);
+        assert_eq!(unmatched.input_device_id.as_deref(), Some("{0.0.1}.mic"));
+        assert_eq!(unmatched.output_device_id.as_deref(), Some("{0.0.0}.dac"));
+        assert_eq!(unmatched.buffer_frames, 256);
+    }
+
+    #[test]
+    fn host_profile_override_from_effective_preserves_pinned_and_diffs_changes() {
+        let global = DriverConfig {
+            mode: AudioMode::Shared,
+            buffer_frames: 256,
+            input_device_id: Some("mic-1".to_string()),
+            ..Default::default()
+        };
+        let existing = HostProfileOverride::from_core_settings(&global);
+        let mut edited = global.global_only();
+        edited.mode = AudioMode::Exclusive;
+        edited.input_device_id = None;
+        edited.exclusive_fallback_to_shared = true;
+
+        let updated = HostProfileOverride::from_effective(&global, Some(&existing), &edited);
+        assert_eq!(updated.mode, Some(AudioMode::Exclusive));
+        assert_eq!(updated.input_device_id.as_deref(), Some("none"));
+        assert_eq!(updated.buffer_frames, Some(256)); // stayed pinned
+        assert_eq!(updated.exclusive_fallback_to_shared, Some(true));
+        assert_eq!(updated.output_device_id, None); // still inherits global
     }
 }

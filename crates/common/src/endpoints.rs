@@ -43,7 +43,7 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
             let name = get_device_friendly_name(&device);
             let is_default = default_id.as_deref() == Some(id.as_str());
 
-            let (channels, min_p, def_p, max_p) =
+            let (channels, sample_rate, min_p, def_p, max_p) =
                 unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
                     .ok()
                     .and_then(|client| {
@@ -52,7 +52,9 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
                         if mix_raw.is_null() {
                             return None;
                         }
-                        let ch = unsafe { mix_raw.read_unaligned() }.nChannels;
+                        let mix = unsafe { mix_raw.read_unaligned() };
+                        let ch = mix.nChannels;
+                        let rate = (mix.nSamplesPerSec > 0).then_some(mix.nSamplesPerSec);
                         let ac3_periods = client.cast::<IAudioClient3>().ok().and_then(|ac3| {
                             let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
                             unsafe {
@@ -68,9 +70,9 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
                             Some((Some(min_f), Some(def_f), Some(max_f)))
                         });
                         let (min_p, def_p, max_p) = ac3_periods.unwrap_or((None, None, None));
-                        Some((ch, min_p, def_p, max_p))
+                        Some((ch, rate, min_p, def_p, max_p))
                     })
-                    .unwrap_or((2, None, None, None));
+                    .unwrap_or((2, None, None, None, None));
 
             results.push(EndpointInfo {
                 id,
@@ -78,6 +80,7 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
                 direction: dir,
                 is_default,
                 channels,
+                sample_rate,
                 min_period_frames: min_p,
                 default_period_frames: def_p,
                 max_period_frames: max_p,

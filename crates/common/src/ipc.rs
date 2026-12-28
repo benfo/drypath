@@ -13,6 +13,14 @@ pub enum EndpointDirection {
     Output,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExclusiveFallbackReason {
+    /// Device was already in use exclusively by another app (`AUDCLNT_E_DEVICE_IN_USE`).
+    DeviceInUse,
+    /// Exclusive mode is disabled for this endpoint in Windows Sound Settings (`AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`).
+    ExclusiveNotAllowed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointInfo {
     pub id: String,
@@ -20,6 +28,8 @@ pub struct EndpointInfo {
     pub direction: EndpointDirection,
     pub is_default: bool,
     pub channels: u16,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
     pub min_period_frames: Option<u32>,
     pub default_period_frames: Option<u32>,
     pub max_period_frames: Option<u32>,
@@ -36,6 +46,10 @@ pub struct DriverStatus {
     pub output_latency_ms: f32,
     pub xruns: u64,
     pub exclusive_released_for_idle: bool,
+    #[serde(default)]
+    pub fallback_reason: Option<ExclusiveFallbackReason>,
+    #[serde(default)]
+    pub active_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

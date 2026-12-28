@@ -128,6 +128,13 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
         style.spacing.interact_size = Vec2::new(36.0, 22.0);
         style.spacing.icon_width = 14.0;
         style.spacing.icon_spacing = 6.0;
+        style.spacing.scroll = egui::style::ScrollStyle {
+            floating: false,
+            bar_width: 8.0,
+            bar_inner_margin: 2.0,
+            bar_outer_margin: 2.0,
+            ..egui::style::ScrollStyle::solid()
+        };
 
         let mut v = if dark {
             egui::Visuals::dark()
@@ -187,7 +194,7 @@ pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui))
         .corner_radius(ROUND_LG)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(title)
                     .size(11.5)
@@ -199,14 +206,98 @@ pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui))
         });
 }
 
-/// Flat inline status indicator (small dot + label).
+/// Crisp collapsible section container (collapsed by default for progressive disclosure).
+pub fn collapsible_section(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    summary: Option<&str>,
+    default_open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let p = palette(ui);
+    egui::Frame::new()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(ROUND_LG)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut header_text = title.to_string();
+            if let Some(s) = summary
+                && !s.is_empty()
+            {
+                header_text = format!("{title}  ·  {s}");
+            }
+            egui::CollapsingHeader::new(
+                egui::RichText::new(header_text)
+                    .size(11.5)
+                    .strong()
+                    .color(p.fg_muted),
+            )
+            .id_salt(id_salt)
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_space(4.0);
+                body(ui);
+            });
+        });
+}
+
+/// Subtle tinted inline callout box for contextual advice (warning or info).
+pub fn callout(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let dark = ui.visuals().dark_mode;
+    let fill = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        if dark { 24 } else { 18 },
+    );
+    let stroke_color = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        if dark { 110 } else { 95 },
+    );
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke_color))
+        .corner_radius(ROUND_MD)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(egui::RichText::new(title).strong().size(12.0).color(accent))
+                    .wrap(),
+            );
+            ui.add_space(2.0);
+            body(ui);
+        });
+}
+
+/// Flat right-aligned status indicator (small dot + label) intended for a right-to-left layout.
 pub fn status_indicator(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    ui.spacing_mut().item_spacing.x = 6.0;
+    // In a right-to-left parent layout, adding the label first places it on the right and
+    // places the dot immediately to its left without collapsing available width.
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
         let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.0, color);
-        ui.label(egui::RichText::new(text).size(12.0).color(color));
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
+        });
+    }
 }
 
 /// Standard accented primary button.

@@ -9,11 +9,11 @@
 use std::ffi::c_void;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use ferric_common::{AudioMode, SampleType};
+use ferric_common::{AudioMode, ExclusiveFallbackReason, SampleType};
 use rtrb::{Consumer, Producer, RingBuffer};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
@@ -64,10 +64,13 @@ pub struct SharedTelemetry {
     pub peak_out_bits: AtomicU32,
     pub ring_fill_ratio_bits: AtomicU32,
     pub actual_period_frames: AtomicU32,
+    pub active_sample_rate: AtomicU32,
     pub input_latency_frames: AtomicU32,
     pub output_latency_frames: AtomicU32,
     pub exclusive_released_for_idle: AtomicBool,
     pub running: AtomicBool,
+    runtime_mode_raw: AtomicU8,
+    fallback_reason_raw: AtomicU8,
 }
 
 impl SharedTelemetry {
@@ -94,6 +97,40 @@ impl SharedTelemetry {
 
     pub fn ring_fill_ratio(&self) -> f32 {
         f32::from_bits(self.ring_fill_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_runtime_mode(&self, mode: Option<AudioMode>) {
+        let code = match mode {
+            None => 0,
+            Some(AudioMode::Shared) => 1,
+            Some(AudioMode::Exclusive) => 2,
+        };
+        self.runtime_mode_raw.store(code, Ordering::Release);
+    }
+
+    pub fn runtime_mode(&self) -> Option<AudioMode> {
+        match self.runtime_mode_raw.load(Ordering::Acquire) {
+            1 => Some(AudioMode::Shared),
+            2 => Some(AudioMode::Exclusive),
+            _ => None,
+        }
+    }
+
+    pub fn set_fallback_reason(&self, reason: Option<ExclusiveFallbackReason>) {
+        let code = match reason {
+            None => 0,
+            Some(ExclusiveFallbackReason::DeviceInUse) => 1,
+            Some(ExclusiveFallbackReason::ExclusiveNotAllowed) => 2,
+        };
+        self.fallback_reason_raw.store(code, Ordering::Release);
+    }
+
+    pub fn fallback_reason(&self) -> Option<ExclusiveFallbackReason> {
+        match self.fallback_reason_raw.load(Ordering::Acquire) {
+            1 => Some(ExclusiveFallbackReason::DeviceInUse),
+            2 => Some(ExclusiveFallbackReason::ExclusiveNotAllowed),
+            _ => None,
+        }
     }
 }
 
@@ -123,6 +160,7 @@ pub struct EngineStartParams {
     pub drift_compensation: bool,
     pub auto_release_exclusive: bool,
     pub auto_release_idle_ms: u32,
+    pub exclusive_fallback_to_shared: bool,
     pub bindings: Vec<ChannelBinding>,
     pub callbacks: AsioCallbacks,
     pub telemetry: Arc<SharedTelemetry>,
@@ -271,6 +309,7 @@ impl AudioEngine {
             let cap_rate = params.sample_rate;
             let cap_period = params.asio_buffer_frames;
             let cap_sample_type = params.asio_sample_type;
+            let cap_allow_fallback = params.exclusive_fallback_to_shared;
             let cap_reset_trigger = params.reset_trigger.clone();
 
             let handle = thread::Builder::new()
@@ -284,6 +323,7 @@ impl AudioEngine {
                             cap_rate,
                             cap_period,
                             cap_sample_type,
+                            cap_allow_fallback,
                             producer,
                             cap_telemetry,
                             cap_reset_trigger,
@@ -400,6 +440,9 @@ impl AudioEngine {
         self.telemetry
             .exclusive_released_for_idle
             .store(false, Ordering::Release);
+        self.telemetry.set_runtime_mode(None);
+        self.telemetry.set_fallback_reason(None);
+        self.telemetry.active_sample_rate.store(0, Ordering::Release);
     }
 }
 
@@ -417,6 +460,7 @@ fn capture_thread_main(
     sample_rate: u32,
     desired_period_frames: u32,
     sample_type: SampleType,
+    allow_exclusive_fallback: bool,
     mut producer: Producer<f32>,
     telemetry: Arc<SharedTelemetry>,
     reset_trigger: Option<ResetTrigger>,
@@ -434,6 +478,7 @@ fn capture_thread_main(
         sample_rate,
         desired_period_frames,
         sample_type,
+        allow_exclusive_fallback,
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -713,7 +758,7 @@ impl RenderContext {
         let fifo_frames = (asio_frames.max(active_stream.buffer_frames as usize) * 4).max(1024);
         let excl_fifo = InterleavedFifo::new(fifo_frames * wasapi_channels);
 
-        let idle_threshold_frames: u64 = if params.mode == AudioMode::Exclusive
+        let idle_threshold_frames: u64 = if active_stream.mode == AudioMode::Exclusive
             && params.auto_release_exclusive
             && params.auto_release_idle_ms > 0
         {
@@ -838,46 +883,69 @@ impl RenderContext {
                 self.sample_rate,
                 self.params.asio_buffer_frames,
                 self.params.asio_sample_type,
+                self.params.exclusive_fallback_to_shared,
             )
         {
-            let (started, init_written) = if reopened.buffer_frames as usize == self.asio_frames {
-                // Write the wake-up block directly as the initial buffer so the attack isn't lost.
-                let mut w = 0u64;
-                if let Ok(dst) =
-                    unsafe { reopened.render_client.GetBuffer(reopened.buffer_frames) }
+            let (started, init_written) =
+                if reopened.mode == AudioMode::Exclusive
+                    && reopened.buffer_frames as usize == self.asio_frames
                 {
-                    unsafe {
-                        planar_asio_to_interleaved_wasapi(
-                            &self.out_ptrs[self.double_buf_idx],
-                            self.params.asio_sample_type,
-                            dst,
-                            reopened.format,
-                            self.wasapi_channels,
-                            self.asio_frames,
-                        );
-                    }
-                    if unsafe {
-                        reopened
-                            .render_client
-                            .ReleaseBuffer(reopened.buffer_frames, 0)
-                    }
-                    .is_ok()
+                    // Write the wake-up block directly as the initial buffer so the attack isn't lost.
+                    let mut w = 0u64;
+                    if let Ok(dst) =
+                        unsafe { reopened.render_client.GetBuffer(reopened.buffer_frames) }
                     {
-                        w = reopened.buffer_frames as u64;
+                        unsafe {
+                            planar_asio_to_interleaved_wasapi(
+                                &self.out_ptrs[self.double_buf_idx],
+                                self.params.asio_sample_type,
+                                dst,
+                                reopened.format,
+                                self.wasapi_channels,
+                                self.asio_frames,
+                            );
+                        }
+                        if unsafe {
+                            reopened
+                                .render_client
+                                .ReleaseBuffer(reopened.buffer_frames, 0)
+                        }
+                        .is_ok()
+                        {
+                            w = reopened.buffer_frames as u64;
+                        }
                     }
-                }
-                (unsafe { reopened.audio_client.Start() }.is_ok(), w)
-            } else {
-                self.excl_fifo.clear();
-                match prefill_and_start_render(&reopened) {
-                    Ok(w) => (true, w),
-                    Err(_) => (false, 0),
-                }
-            };
+                    (unsafe { reopened.audio_client.Start() }.is_ok(), w)
+                } else {
+                    self.excl_fifo.clear();
+                    match prefill_and_start_render(&reopened) {
+                        Ok(w) => (true, w),
+                        Err(_) => (false, 0),
+                    }
+                };
 
             if started {
                 self.written_frames = init_written;
                 self.silent_frames = 0;
+                self.sample_rate = reopened.sample_rate;
+                self.params
+                    .telemetry
+                    .set_runtime_mode(Some(reopened.mode));
+                self.params
+                    .telemetry
+                    .set_fallback_reason(reopened.fallback_reason);
+                self.params
+                    .telemetry
+                    .active_sample_rate
+                    .store(reopened.sample_rate, Ordering::Release);
+                self.params
+                    .telemetry
+                    .actual_period_frames
+                    .store(reopened.period_frames, Ordering::Release);
+                self.params.telemetry.output_latency_frames.store(
+                    reopened.stream_latency_frames + reopened.period_frames,
+                    Ordering::Release,
+                );
                 self.params
                     .telemetry
                     .exclusive_released_for_idle
@@ -902,9 +970,11 @@ impl RenderContext {
             }
         };
 
-        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring.
-        let target_max_padding =
-            (stream.period_frames as usize * 2).min(stream.buffer_frames as usize);
+        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring,
+        // while still guaranteeing room for at least one ASIO block (e.g. after Exclusive fallback).
+        let target_max_padding = (stream.period_frames as usize * 2)
+            .max(self.asio_frames)
+            .min(stream.buffer_frames as usize);
         let mut avail = target_max_padding.saturating_sub(padding);
         let mut block_peak = 0.0_f32;
 
@@ -1120,6 +1190,7 @@ fn render_thread_main(
         params.sample_rate,
         params.asio_buffer_frames,
         params.asio_sample_type,
+        params.exclusive_fallback_to_shared,
     ) {
         Ok(s) => s,
         Err(err) => {
@@ -1138,6 +1209,16 @@ fn render_thread_main(
     let high_res_timer = HighResTimer::new();
 
     let out_latency = active_stream.stream_latency_frames + active_stream.period_frames;
+    params
+        .telemetry
+        .set_runtime_mode(Some(active_stream.mode));
+    params
+        .telemetry
+        .set_fallback_reason(active_stream.fallback_reason);
+    params
+        .telemetry
+        .active_sample_rate
+        .store(active_stream.sample_rate, Ordering::Release);
     params
         .telemetry
         .actual_period_frames
