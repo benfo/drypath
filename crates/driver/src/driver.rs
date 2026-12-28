@@ -1,25 +1,38 @@
 //! `IASIO` COM object implementation for Ferric Audio backed by the direct WASAPI audio engine.
 
 use std::ffi::{c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ferric_common::config::load_config;
-use ferric_common::{AudioMode, DRIVER_NAME, DRIVER_VERSION, DriverConfig};
+use ferric_common::config::{config_path, load_config, save_config_to};
+use ferric_common::{
+    AudioMode, DRIVER_NAME, DRIVER_VERSION, DriverConfig, DriverStatus, EndpointInfo,
+    PANEL_EXE_NAME, PANEL_WINDOW_TITLE, TelemetrySample,
+};
 use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
-use windows_core::{GUID, HRESULT};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+use windows_core::{GUID, HRESULT, PCWSTR};
 
 use crate::asio_abi::{
     ASE_HW_MALFUNCTION, ASE_INVALID_MODE, ASE_INVALID_PARAMETER, ASE_NOT_PRESENT, ASE_OK,
     ASIO_FALSE, ASIO_TRUE, AsioBool, AsioBufferInfo, AsioCallbacks, AsioChannelInfo,
     AsioClockSource, AsioError, AsioSampleRate, AsioSamples, AsioTimeStamp, IAsioVtbl,
-    to_asio_sample_type, write_c_string,
+    K_ASIO_RESET_REQUEST, K_ASIO_SELECTOR_SUPPORTED, to_asio_sample_type, write_c_string,
 };
-use crate::com::{CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count};
+use crate::com::{
+    CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count, module_handle,
+};
 use crate::engine::{AudioEngine, ChannelBinding, EngineStartParams, SharedTelemetry};
 use crate::ffi_guard;
+use crate::ipc_server::{IpcHandler, IpcServer};
 use crate::wasapi::{
-    DeviceProfile, can_support_sample_rate, probe_capture_device, probe_render_device,
+    DeviceProfile, can_support_sample_rate, enumerate_endpoints, probe_capture_device,
+    probe_render_device,
 };
 
 struct AllocatedChannel {
@@ -95,18 +108,262 @@ impl DriverState {
     }
 }
 
+fn current_host_process_name() -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+}
+
+fn current_dll_dir() -> Option<PathBuf> {
+    let hmod = module_handle();
+    if hmod.is_invalid() || hmod.0.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(Some(hmod), &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    Path::new(&full).parent().map(Path::to_path_buf)
+}
+
+fn focus_existing_control_panel() -> bool {
+    let title_w: Vec<u16> = PANEL_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+fn panel_exe_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dll_dir) = current_dll_dir() {
+        candidates.push(dll_dir.join(PANEL_EXE_NAME));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let p = exe_dir.join(PANEL_EXE_NAME);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    candidates.push(PathBuf::from(PANEL_EXE_NAME));
+    candidates
+}
+
+/// Focuses an existing `ferric-panel.exe` window if already open, or spawns it out-of-process.
+fn launch_or_focus_control_panel() -> Result<(), String> {
+    if focus_existing_control_panel() {
+        return Ok(());
+    }
+
+    let mut last_err = None;
+    for candidate in panel_exe_candidates() {
+        // For explicit filesystem paths, skip non-existent candidates before trying PATH fallback.
+        if candidate.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !candidate.exists() {
+            continue;
+        }
+        match Command::new(&candidate).spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(format!("{}: {err}", candidate.display())),
+        }
+    }
+
+    Err(format!(
+        "Could not launch {PANEL_EXE_NAME} ({})",
+        last_err.unwrap_or_else(|| "executable not found next to ferric_audio.dll or in PATH".to_string())
+    ))
+}
+
+struct DriverIpcHandler {
+    state: Arc<Mutex<DriverState>>,
+    telemetry: Arc<SharedTelemetry>,
+    host_name: Option<String>,
+    config_save_path: PathBuf,
+}
+
+impl IpcHandler for DriverIpcHandler {
+    fn get_status(&self) -> DriverStatus {
+        let streaming = self.telemetry.running.load(Ordering::Acquire);
+        let actual_period = self.telemetry.actual_period_frames.load(Ordering::Acquire);
+        let in_lat_frames = self.telemetry.input_latency_frames.load(Ordering::Acquire);
+        let out_lat_frames = self.telemetry.output_latency_frames.load(Ordering::Acquire);
+        let xruns = self.telemetry.xruns.load(Ordering::Relaxed);
+        let exclusive_released_for_idle = self
+            .telemetry
+            .exclusive_released_for_idle
+            .load(Ordering::Acquire);
+
+        let (negotiated_mode, sample_rate, fallback_period) = self
+            .state
+            .lock()
+            .map(|s| {
+                let mode = s
+                    .render_profile
+                    .as_ref()
+                    .map(|p| p.negotiated_mode)
+                    .unwrap_or(s.config.mode);
+                let rate = s.sample_rate.round().max(1.0) as u32;
+                let period = s.buffer_size.max(0) as u32;
+                (mode, rate, period)
+            })
+            .unwrap_or((AudioMode::Shared, 48_000, 128));
+
+        let actual_period_frames = if actual_period > 0 {
+            actual_period
+        } else {
+            fallback_period
+        };
+        let rate_f = (sample_rate.max(1)) as f32;
+
+        DriverStatus {
+            active_host: self.host_name.clone(),
+            streaming,
+            negotiated_mode,
+            sample_rate,
+            actual_period_frames,
+            input_latency_ms: (in_lat_frames as f32) * 1000.0 / rate_f,
+            output_latency_ms: (out_lat_frames as f32) * 1000.0 / rate_f,
+            xruns,
+            exclusive_released_for_idle,
+        }
+    }
+
+    fn get_config(&self) -> DriverConfig {
+        self.state
+            .lock()
+            .map(|s| s.config.clone())
+            .unwrap_or_else(|_| load_config())
+    }
+
+    fn list_devices(&self) -> Result<Vec<EndpointInfo>, String> {
+        enumerate_endpoints()
+    }
+
+    fn apply_config(&self, config: DriverConfig) -> Result<(), String> {
+        save_config_to(&self.config_save_path, &config)
+            .map_err(|err| format!("Failed to save config: {err}"))?;
+
+        let (asio_message_cb, is_streaming) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "Driver state lock poisoned".to_string())?;
+            state.config = config.clone();
+            let cb = state.callbacks.and_then(|c| c.asio_message);
+            let streaming = state.engine.is_some();
+            (cb, streaming)
+        };
+
+        // If not currently streaming, refresh device profiles immediately so status reflects changes.
+        if !is_streaming {
+            let render_res = probe_render_device(&config);
+            let capture_res = probe_capture_device(&config);
+            if let Ok(mut state) = self.state.lock() {
+                if let Ok(profile) = render_res {
+                    state.sample_rate = profile.sample_rate as f64;
+                    state.buffer_size = profile.preferred_period_frames as i32;
+                    self.telemetry
+                        .actual_period_frames
+                        .store(profile.preferred_period_frames, Ordering::Release);
+                    self.telemetry.output_latency_frames.store(
+                        profile.stream_latency_frames + profile.preferred_period_frames,
+                        Ordering::Release,
+                    );
+                    state.render_profile = Some(profile);
+                }
+                match capture_res {
+                    Ok(Some(cap)) => {
+                        self.telemetry.input_latency_frames.store(
+                            cap.stream_latency_frames + cap.preferred_period_frames,
+                            Ordering::Release,
+                        );
+                        state.capture_profile = Some(cap);
+                    }
+                    Ok(None) | Err(_) => {
+                        self.telemetry.input_latency_frames.store(0, Ordering::Release);
+                        state.capture_profile = None;
+                    }
+                }
+            }
+        }
+
+        // Request an ASIO reset from the host DAW OUTSIDE the mutex so it can safely re-init us.
+        if let Some(msg_cb) = asio_message_cb {
+            unsafe {
+                let supported = msg_cb(
+                    K_ASIO_SELECTOR_SUPPORTED,
+                    K_ASIO_RESET_REQUEST,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if supported == 1 {
+                    let _ = msg_cb(
+                        K_ASIO_RESET_REQUEST,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn telemetry_sample(&self) -> TelemetrySample {
+        TelemetrySample {
+            peak_in: self.telemetry.peak_in(),
+            peak_out: self.telemetry.peak_out(),
+            ring_fill_ratio: self.telemetry.ring_fill_ratio(),
+        }
+    }
+}
+
 #[repr(C)]
 pub struct FerricAsioDriver {
     pub lp_vtbl: *const IAsioVtbl,
     ref_count: AtomicU32,
     telemetry: Arc<SharedTelemetry>,
-    state: Mutex<DriverState>,
+    state: Arc<Mutex<DriverState>>,
+    ipc_server: Mutex<Option<IpcServer>>,
 }
 
 impl Drop for FerricAsioDriver {
     fn drop(&mut self) {
+        // Stop IPC server first so no background client thread can touch driver state after drop.
+        if let Ok(mut guard) = self.ipc_server.lock()
+            && let Some(mut srv) = guard.take()
+        {
+            srv.stop();
+        }
         // Always stop and join audio threads before channel buffers are dropped.
-        let engine = self.state.get_mut().ok().and_then(|s| s.engine.take());
+        let engine = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut s| s.engine.take());
         if let Some(mut eng) = engine {
             eng.stop();
         }
@@ -147,8 +404,27 @@ impl FerricAsioDriver {
             lp_vtbl: &IASIO_VTBL,
             ref_count: AtomicU32::new(1),
             telemetry: Arc::new(SharedTelemetry::default()),
-            state: Mutex::new(DriverState::new()),
+            state: Arc::new(Mutex::new(DriverState::new())),
+            ipc_server: Mutex::new(None),
         }))
+    }
+
+    fn ensure_ipc_server_started(&self) {
+        let Ok(mut guard) = self.ipc_server.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let handler = Arc::new(DriverIpcHandler {
+            state: Arc::clone(&self.state),
+            telemetry: Arc::clone(&self.telemetry),
+            host_name: current_host_process_name(),
+            config_save_path: config_path(),
+        });
+        if let Ok(server) = IpcServer::start(handler) {
+            *guard = Some(server);
+        }
     }
 
     #[inline]
@@ -289,6 +565,8 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
         }
 
         state.initialized = true;
+        drop(state);
+        driver.ensure_ipc_server_started();
         ASIO_TRUE
     })
 }
@@ -813,10 +1091,19 @@ unsafe extern "system" fn asio_dispose_buffers(this: *mut c_void) -> AsioError {
     })
 }
 
-unsafe extern "system" fn asio_control_panel(_this: *mut c_void) -> AsioError {
+unsafe extern "system" fn asio_control_panel(this: *mut c_void) -> AsioError {
     ffi_guard(ASE_NOT_PRESENT, || {
-        // Milestone 3 will launch/focus `ferric-panel.exe` out-of-process over IPC.
-        ASE_OK
+        match launch_or_focus_control_panel() {
+            Ok(()) => ASE_OK,
+            Err(err) => {
+                if let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) })
+                    && let Ok(mut state) = driver.state.lock()
+                {
+                    state.set_error(err);
+                }
+                ASE_NOT_PRESENT
+            }
+        }
     })
 }
 
@@ -1004,10 +1291,76 @@ mod tests {
                 }
             }
             assert_eq!(unsafe { (vtbl.dispose_buffers)(driver_raw) }, ASE_OK);
+
+            // Verify live Named Pipe IPC server responds to status & config queries.
+            if let Ok(mut ipc) = ferric_common::IpcClient::connect(500) {
+                let status = ipc.get_status().expect("IPC get_status");
+                assert!(status.active_host.is_some());
+                assert!(status.sample_rate >= 44_100);
+                let _cfg = ipc.get_config().expect("IPC get_config");
+            }
         }
 
-        // 4. Release IASIO and verify DllCanUnloadNow returns S_OK
+        // 4. Release IASIO and verify DllCanUnloadNow returns S_OK (confirms IPC & audio threads joined)
         assert_eq!(unsafe { (vtbl.release)(driver_raw) }, 0);
         assert_eq!(dll_can_unload_now(), S_OK);
+    }
+
+    static RESET_REQUEST_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn test_asio_message(
+        selector: i32,
+        value: i32,
+        _message: *mut c_void,
+        _opt: *mut f64,
+    ) -> i32 {
+        if selector == K_ASIO_SELECTOR_SUPPORTED && value == K_ASIO_RESET_REQUEST {
+            return 1;
+        }
+        if selector == K_ASIO_RESET_REQUEST {
+            RESET_REQUEST_COUNT.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+        0
+    }
+
+    #[test]
+    fn ipc_apply_config_persists_and_requests_host_reset() {
+        RESET_REQUEST_COUNT.store(0, Ordering::Relaxed);
+        let temp_cfg = std::env::temp_dir().join(format!(
+            "ferric-driver-test-{}.toml",
+            std::process::id()
+        ));
+
+        let mut state = DriverState::new();
+        state.callbacks = Some(AsioCallbacks {
+            buffer_switch: Some(test_buffer_switch),
+            sample_rate_did_change: None,
+            asio_message: Some(test_asio_message),
+            buffer_switch_time_info: None,
+        });
+
+        let handler = DriverIpcHandler {
+            state: Arc::new(Mutex::new(state)),
+            telemetry: Arc::new(SharedTelemetry::default()),
+            host_name: Some("UnitTestHost.exe".to_string()),
+            config_save_path: temp_cfg.clone(),
+        };
+
+        let mut desired = DriverConfig::default();
+        desired.buffer_frames = 256;
+        desired.auto_release_idle_ms = 5_000;
+
+        handler
+            .apply_config(desired.clone())
+            .expect("apply_config should succeed");
+
+        assert_eq!(RESET_REQUEST_COUNT.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.get_config(), desired);
+
+        let loaded = ferric_common::config::load_config_from(&temp_cfg).expect("reload saved TOML");
+        assert_eq!(loaded, desired);
+
+        let _ = std::fs::remove_file(&temp_cfg);
     }
 }
