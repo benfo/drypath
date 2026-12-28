@@ -11,6 +11,85 @@ use crate::constants::{CONFIG_DIR_NAME, CONFIG_FILE_NAME};
 pub const OVERRIDE_NONE_SENTINEL: &str = "none";
 /// Sentinel value in [`HostProfileOverride::output_device_id`] to explicitly select the Windows default output.
 pub const OVERRIDE_DEFAULT_SENTINEL: &str = "default";
+/// Prefix for WASAPI loopback inputs stored in [`DriverConfig::input_device_id`].
+pub const LOOPBACK_PREFIX: &str = "loopback:";
+/// Sentinel [`DriverConfig::input_device_id`] for capturing the Windows default playback endpoint.
+pub const LOOPBACK_DEFAULT_ID: &str = "loopback:default";
+
+/// Parsed interpretation of [`DriverConfig::input_device_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSource<'a> {
+    Disabled,
+    /// Standard WASAPI capture (`eCapture`) endpoint ID.
+    Capture(&'a str),
+    /// WASAPI loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) on the Windows default render (`eRender`) endpoint.
+    LoopbackDefault,
+    /// WASAPI loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) on a specific render (`eRender`) endpoint ID.
+    LoopbackDevice(&'a str),
+}
+
+impl<'a> InputSource<'a> {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, InputSource::Disabled)
+    }
+
+    pub const fn is_loopback(self) -> bool {
+        matches!(
+            self,
+            InputSource::LoopbackDefault | InputSource::LoopbackDevice(_)
+        )
+    }
+
+    /// Returns `Some(None)` for default loopback, `Some(Some(id))` for a specific playback
+    /// endpoint loopback, or `None` if this source is not loopback.
+    pub const fn loopback_target_id(self) -> Option<Option<&'a str>> {
+        match self {
+            InputSource::LoopbackDefault => Some(None),
+            InputSource::LoopbackDevice(id) => Some(Some(id)),
+            InputSource::Disabled | InputSource::Capture(_) => None,
+        }
+    }
+
+    /// Returns the underlying concrete Windows endpoint ID when pinned (stripping any
+    /// `"loopback:"` prefix), or `None` when disabled or following the default endpoint.
+    pub const fn raw_endpoint_id(self) -> Option<&'a str> {
+        match self {
+            InputSource::Capture(id) | InputSource::LoopbackDevice(id) => Some(id),
+            InputSource::Disabled | InputSource::LoopbackDefault => None,
+        }
+    }
+}
+
+/// Parses an optional [`DriverConfig::input_device_id`] into a structured [`InputSource`].
+pub fn parse_input_source(input_device_id: Option<&str>) -> InputSource<'_> {
+    let Some(trimmed) = input_device_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return InputSource::Disabled;
+    };
+    if trimmed.len() >= LOOPBACK_PREFIX.len()
+        && trimmed[..LOOPBACK_PREFIX.len()].eq_ignore_ascii_case(LOOPBACK_PREFIX)
+    {
+        let rest = trimmed[LOOPBACK_PREFIX.len()..].trim();
+        if rest.is_empty() || rest.eq_ignore_ascii_case(OVERRIDE_DEFAULT_SENTINEL) {
+            InputSource::LoopbackDefault
+        } else {
+            InputSource::LoopbackDevice(rest)
+        }
+    } else {
+        InputSource::Capture(trimmed)
+    }
+}
+
+/// Formats a loopback [`DriverConfig::input_device_id`] for either the Windows default playback
+/// endpoint (`None`) or a specific playback endpoint ID (`Some(id)`).
+pub fn format_loopback_input_id(endpoint_id: Option<&str>) -> String {
+    match endpoint_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => LOOPBACK_DEFAULT_ID.to_string(),
+        Some(id) if id.eq_ignore_ascii_case(OVERRIDE_DEFAULT_SENTINEL) => {
+            LOOPBACK_DEFAULT_ID.to_string()
+        }
+        Some(id) => format!("{LOOPBACK_PREFIX}{id}"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioMode {
@@ -468,5 +547,54 @@ mod tests {
         assert_eq!(updated.buffer_frames, Some(256)); // stayed pinned
         assert_eq!(updated.exclusive_fallback_to_shared, Some(true));
         assert_eq!(updated.output_device_id, None); // still inherits global
+    }
+
+    #[test]
+    fn loopback_input_id_parsing_formatting_and_profile_roundtrip() {
+        assert_eq!(parse_input_source(None), InputSource::Disabled);
+        assert_eq!(parse_input_source(Some("  ")), InputSource::Disabled);
+        assert_eq!(
+            parse_input_source(Some("{0.0.1}.mic")),
+            InputSource::Capture("{0.0.1}.mic")
+        );
+        assert_eq!(
+            parse_input_source(Some("loopback:default")),
+            InputSource::LoopbackDefault
+        );
+        assert_eq!(
+            parse_input_source(Some("LOOPBACK:")),
+            InputSource::LoopbackDefault
+        );
+        assert_eq!(
+            parse_input_source(Some("loopback:{0.0.0}.speakers")),
+            InputSource::LoopbackDevice("{0.0.0}.speakers")
+        );
+        assert!(parse_input_source(Some("loopback:default")).is_loopback());
+        assert_eq!(
+            parse_input_source(Some("loopback:{0.0.0}.speakers")).raw_endpoint_id(),
+            Some("{0.0.0}.speakers")
+        );
+        assert_eq!(format_loopback_input_id(None), "loopback:default");
+        assert_eq!(
+            format_loopback_input_id(Some("{0.0.0}.speakers")),
+            "loopback:{0.0.0}.speakers"
+        );
+
+        let mut cfg = DriverConfig::default();
+        cfg.host_profiles.insert(
+            "reaper.exe".to_string(),
+            HostProfileOverride {
+                input_device_id: Some(LOOPBACK_DEFAULT_ID.to_string()),
+                ..Default::default()
+            },
+        );
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize");
+        let parsed: DriverConfig = toml::from_str(&serialized).expect("deserialize");
+        let (resolved, matched) = parsed.resolve_for_host(Some("REAPER.EXE"));
+        assert_eq!(matched.as_deref(), Some("reaper.exe"));
+        assert_eq!(
+            parse_input_source(resolved.input_device_id.as_deref()),
+            InputSource::LoopbackDefault
+        );
     }
 }

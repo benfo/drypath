@@ -5,14 +5,19 @@ use ferric_common::win_com::{
     CoTaskMemBox, create_device_enumerator, get_device_friendly_name, get_device_id,
 };
 pub use ferric_common::win_com::ComGuard;
-use ferric_common::{AudioMode, DriverConfig, EndpointInfo, ExclusiveFallbackReason, SampleType};
+use ferric_common::{
+    AudioMode, DriverConfig, EndpointInfo, ExclusiveFallbackReason, InputSource, SampleType,
+    parse_input_source,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
-    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, EDataFlow, IAudioCaptureClient, IAudioClient,
-    IAudioClient3, IAudioClock, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, EDataFlow,
+    IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioClock, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Threading::CreateEventW;
@@ -108,6 +113,7 @@ pub struct DeviceProfile {
     pub supports_audioclient3: bool,
     pub negotiated_mode: AudioMode,
     pub stream_latency_frames: u32,
+    pub fallback_reason: Option<ExclusiveFallbackReason>,
 }
 
 /// Active initialized WASAPI render stream ready for `Start()` and event-driven rendering.
@@ -141,11 +147,69 @@ impl ActiveRenderStream {
     }
 }
 
-/// Active initialized WASAPI capture stream ready for `Start()` and event-driven capture.
+/// Lightweight Shared-mode silent render client that keeps the Windows audio engine
+/// clocking a loopback target endpoint continuously even during complete desktop silence.
+pub struct LoopbackKeepalive {
+    audio_client: IAudioClient,
+    render_client: IAudioRenderClient,
+    buffer_frames: u32,
+}
+
+impl LoopbackKeepalive {
+    fn start(device: &IMMDevice, mix_raw: *const WAVEFORMATEX) -> Option<Self> {
+        let client = activate_audio_client(device).ok()?;
+        // 100 ms Shared-mode buffer; we top it up with silent frames inside the capture loop.
+        unsafe {
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_raw, None)
+                .ok()?;
+        }
+        let buffer_frames = unsafe { client.GetBufferSize() }.ok()?;
+        if buffer_frames == 0 {
+            return None;
+        }
+        let render_client: IAudioRenderClient = unsafe { client.GetService() }.ok()?;
+        if unsafe { render_client.GetBuffer(buffer_frames) }.is_ok() {
+            let _ = unsafe {
+                render_client.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+            };
+        }
+        unsafe { client.Start() }.ok()?;
+        Some(Self {
+            audio_client: client,
+            render_client,
+            buffer_frames,
+        })
+    }
+
+    /// Tops up the silent render stream using `AUDCLNT_BUFFERFLAGS_SILENT` (zero memcpy).
+    pub fn pump_silence(&self) {
+        let Ok(padding) = (unsafe { self.audio_client.GetCurrentPadding() }) else {
+            return;
+        };
+        let avail = self.buffer_frames.saturating_sub(padding);
+        if avail > 0 && unsafe { self.render_client.GetBuffer(avail) }.is_ok() {
+            let _ = unsafe {
+                self.render_client
+                    .ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+            };
+        }
+    }
+}
+
+impl Drop for LoopbackKeepalive {
+    fn drop(&mut self) {
+        let _ = unsafe { self.audio_client.Stop() };
+    }
+}
+
+/// Active initialized WASAPI capture stream ready for `Start()` and event-driven or timer-paced capture.
 pub struct ActiveCaptureStream {
     pub audio_client: IAudioClient,
     pub capture_client: IAudioCaptureClient,
-    pub event: OwnedHandle,
+    pub event: Option<OwnedHandle>,
+    pub keepalive: Option<LoopbackKeepalive>,
+    pub is_loopback: bool,
     pub format: WasapiSampleFormat,
     pub channels: u16,
     pub sample_rate: u32,
@@ -346,6 +410,8 @@ fn probe_device(
     flow: EDataFlow,
     device_id: Option<&str>,
     config: &DriverConfig,
+    mode_override: Option<AudioMode>,
+    fallback_reason: Option<ExclusiveFallbackReason>,
 ) -> Result<DeviceProfile, String> {
     let device = resolve_device(enumerator, flow, device_id)?;
     let id = get_device_id(&device)?;
@@ -362,7 +428,9 @@ fn probe_device(
     unsafe { client.GetDevicePeriod(Some(&mut default_hns), Some(&mut min_hns)) }
         .map_err(|e| format!("IAudioClient::GetDevicePeriod failed: {e}"))?;
 
-    if config.mode == AudioMode::Exclusive {
+    let effective_mode = mode_override.unwrap_or(config.mode);
+
+    if effective_mode == AudioMode::Exclusive {
         // Prefer configured sample rate if supported in Exclusive mode, otherwise fall back to mix rate.
         let (rate, wasapi_fmt) = if let Some((_, fmt)) =
             negotiate_exclusive_format(&client, config.sample_rate, channels, config.sample_type)
@@ -397,6 +465,7 @@ fn probe_device(
             supports_audioclient3: false,
             negotiated_mode: AudioMode::Exclusive,
             stream_latency_frames: min_frames,
+            fallback_reason: None,
         });
     }
 
@@ -441,29 +510,113 @@ fn probe_device(
         supports_audioclient3: supports_ac3,
         negotiated_mode: AudioMode::Shared,
         stream_latency_frames: preferred,
+        fallback_reason,
     })
 }
 
+fn probe_loopback_device(
+    enumerator: &IMMDeviceEnumerator,
+    target_render_id: Option<&str>,
+) -> Result<DeviceProfile, String> {
+    let device = resolve_device(enumerator, eRender, target_render_id)?;
+    let id = get_device_id(&device)?;
+    let name = get_device_friendly_name(&device);
+    let client = activate_audio_client(&device)?;
+
+    let mix_raw = unsafe { client.GetMixFormat() }
+        .map_err(|e| format!("IAudioClient::GetMixFormat (loopback) failed: {e}"))?;
+    let _mix_guard = CoTaskMemBox(mix_raw);
+    let (mix_fmt, channels, mix_rate) = parse_wave_format(mix_raw)?;
+
+    let mut default_hns = 0i64;
+    unsafe { client.GetDevicePeriod(Some(&mut default_hns), None) }
+        .map_err(|e| format!("IAudioClient::GetDevicePeriod (loopback) failed: {e}"))?;
+    let def_frames = hns_to_frames(default_hns, mix_rate).max(64);
+
+    Ok(DeviceProfile {
+        device_id: id,
+        device_name: format!("{name} (Loopback)"),
+        channels,
+        sample_rate: mix_rate,
+        min_period_frames: def_frames,
+        max_period_frames: def_frames,
+        default_period_frames: def_frames,
+        fundamental_period_frames: def_frames,
+        preferred_period_frames: def_frames,
+        wasapi_format: mix_fmt,
+        supports_audioclient3: false,
+        negotiated_mode: AudioMode::Shared,
+        stream_latency_frames: def_frames,
+        fallback_reason: None,
+    })
+}
+
+/// Returns `true` when `config.input_device_id` selects a WASAPI loopback target that resolves
+/// to the same concrete Windows `eRender` endpoint as `config.output_device_id`.
+pub fn loopback_shares_render_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    config: &DriverConfig,
+) -> bool {
+    let Some(loopback_target) =
+        parse_input_source(config.input_device_id.as_deref()).loopback_target_id()
+    else {
+        return false;
+    };
+    let Ok(out_dev) = resolve_device(enumerator, eRender, config.output_device_id.as_deref())
+    else {
+        return false;
+    };
+    let Ok(lb_dev) = resolve_device(enumerator, eRender, loopback_target) else {
+        return false;
+    };
+    match (get_device_id(&out_dev), get_device_id(&lb_dev)) {
+        (Ok(out_id), Ok(lb_id)) => out_id.eq_ignore_ascii_case(&lb_id),
+        _ => false,
+    }
+}
+
 /// Probes the configured playback (render) endpoint.
+/// Automatically downgrades Exclusive -> Shared when loopback targets the exact same playback
+/// endpoint (Windows forbids simultaneous Exclusive render + Shared loopback on one endpoint).
 pub fn probe_render_device(config: &DriverConfig) -> Result<DeviceProfile, String> {
     let _com = ComGuard::new_mta()?;
     let enumerator = create_device_enumerator()?;
+    let (mode_override, fallback_reason) =
+        if config.mode == AudioMode::Exclusive && loopback_shares_render_endpoint(&enumerator, config)
+        {
+            (
+                Some(AudioMode::Shared),
+                Some(ExclusiveFallbackReason::LoopbackRequiresShared),
+            )
+        } else {
+            (None, None)
+        };
     probe_device(
         &enumerator,
         eRender,
         config.output_device_id.as_deref(),
         config,
+        mode_override,
+        fallback_reason,
     )
 }
 
-/// Probes the configured capture (input) endpoint, returning `Ok(None)` if input is disabled.
+/// Probes the configured capture or loopback input endpoint, returning `Ok(None)` if input is disabled.
 pub fn probe_capture_device(config: &DriverConfig) -> Result<Option<DeviceProfile>, String> {
-    let Some(input_id) = config.input_device_id.as_deref() else {
+    let source = parse_input_source(config.input_device_id.as_deref());
+    if !source.is_enabled() {
         return Ok(None);
-    };
+    }
     let _com = ComGuard::new_mta()?;
     let enumerator = create_device_enumerator()?;
-    probe_device(&enumerator, eCapture, Some(input_id), config).map(Some)
+    match source {
+        InputSource::Disabled => Ok(None),
+        InputSource::Capture(id) => {
+            probe_device(&enumerator, eCapture, Some(id), config, None, None).map(Some)
+        }
+        InputSource::LoopbackDefault => probe_loopback_device(&enumerator, None).map(Some),
+        InputSource::LoopbackDevice(id) => probe_loopback_device(&enumerator, Some(id)).map(Some),
+    }
 }
 
 /// Checks whether the render endpoint can run at `sample_rate` under `config.mode`.
@@ -778,7 +931,117 @@ pub fn open_render_stream(
     })
 }
 
-/// Opens and initializes a WASAPI capture stream on the current COM-initialized thread.
+fn open_loopback_capture_stream(
+    enumerator: &IMMDeviceEnumerator,
+    target_render_id: Option<&str>,
+    requested_sample_rate: u32,
+) -> Result<ActiveCaptureStream, String> {
+    let device = resolve_device(enumerator, eRender, target_render_id)?;
+    let probe_client = activate_audio_client(&device)?;
+    let mix_raw = unsafe { probe_client.GetMixFormat() }
+        .map_err(|e| format!("IAudioClient::GetMixFormat (loopback) failed: {e}"))?;
+    let _mix_guard = CoTaskMemBox(mix_raw);
+    let (mix_fmt, channels, mix_rate) = parse_wave_format(mix_raw)?;
+    let mut default_hns = 0i64;
+    let _ = unsafe { probe_client.GetDevicePeriod(Some(&mut default_hns), None) };
+    drop(probe_client);
+
+    // Try initializing with AUTOCONVERTPCM when the render stream runs at a different sample rate
+    // (Hybrid Exclusive output at 44.1/96 kHz + Shared loopback at 48 kHz), preferring EVENTCALLBACK
+    // and falling back cleanly to timer-paced loopback if a driver rejects event-driven loopback.
+    let need_src = requested_sample_rate > 0 && requested_sample_rate != mix_rate;
+    let src_wfx = need_src.then(|| {
+        build_extensible_format(requested_sample_rate, channels, WasapiSampleFormat::Float32)
+    });
+
+    let try_init = |use_src: bool, use_event: bool| -> Result<(IAudioClient, WasapiSampleFormat, u32), windows_core::Error> {
+        let client = activate_audio_client(&device).map_err(|_| windows_core::Error::from_thread())?;
+        let mut flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+        if use_event {
+            flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        }
+        let (wfx_ptr, actual_fmt, actual_rate) = if use_src && let Some(ref wfx) = src_wfx {
+            flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            (
+                &wfx.Format as *const WAVEFORMATEX,
+                WasapiSampleFormat::Float32,
+                requested_sample_rate,
+            )
+        } else {
+            (mix_raw as *const WAVEFORMATEX, mix_fmt, mix_rate)
+        };
+        unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, wfx_ptr, None)?;
+        }
+        Ok((client, actual_fmt, actual_rate))
+    };
+
+    let mut attempts: Vec<(bool, bool)> = Vec::with_capacity(4);
+    if need_src {
+        attempts.push((true, true));
+        attempts.push((true, false));
+    }
+    attempts.push((false, true));
+    attempts.push((false, false));
+
+    let mut initialized = None;
+    let mut last_err = None;
+    for (use_src, use_event) in attempts {
+        match try_init(use_src, use_event) {
+            Ok((client, fmt, rate)) => {
+                initialized = Some((client, fmt, rate, use_event));
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    let (client, actual_format, actual_rate, use_event) = initialized.ok_or_else(|| {
+        match last_err {
+            Some(e) => format_wasapi_error("IAudioClient::Initialize(Loopback) failed", &e),
+            None => "IAudioClient::Initialize(Loopback) failed".to_string(),
+        }
+    })?;
+
+    let event = if use_event {
+        let ev = OwnedHandle::new_event(false)?;
+        unsafe { client.SetEventHandle(ev.raw()) }
+            .map_err(|e| format!("IAudioClient::SetEventHandle (loopback) failed: {e}"))?;
+        Some(ev)
+    } else {
+        None
+    };
+
+    let buffer_frames =
+        unsafe { client.GetBufferSize() }.map_err(|e| format!("GetBufferSize (loopback) failed: {e}"))?;
+    let period_frames = hns_to_frames(default_hns, actual_rate).max(64);
+    let latency_hns = unsafe { client.GetStreamLatency() }.unwrap_or(0);
+    let stream_latency_frames = hns_to_frames(latency_hns, actual_rate);
+
+    let capture_client: IAudioCaptureClient = unsafe { client.GetService() }
+        .map_err(|e| format!("GetService(IAudioCaptureClient loopback) failed: {e}"))?;
+
+    // Start the lightweight silent render keepalive so Windows clocks loopback even during silence.
+    let keepalive = LoopbackKeepalive::start(&device, mix_raw);
+
+    Ok(ActiveCaptureStream {
+        audio_client: client,
+        capture_client,
+        event,
+        keepalive,
+        is_loopback: true,
+        format: actual_format,
+        channels,
+        sample_rate: actual_rate,
+        buffer_frames,
+        period_frames,
+        stream_latency_frames,
+        mode: AudioMode::Shared,
+        fallback_reason: None,
+    })
+}
+
+/// Opens and initializes a WASAPI capture or loopback stream on the current COM-initialized thread.
 pub fn open_capture_stream(
     device_id: Option<&str>,
     mode: AudioMode,
@@ -788,6 +1051,20 @@ pub fn open_capture_stream(
     allow_exclusive_fallback: bool,
 ) -> Result<ActiveCaptureStream, String> {
     let enumerator = create_device_enumerator()?;
+    match parse_input_source(device_id) {
+        InputSource::LoopbackDefault => {
+            return open_loopback_capture_stream(&enumerator, None, requested_sample_rate);
+        }
+        InputSource::LoopbackDevice(target_id) => {
+            return open_loopback_capture_stream(
+                &enumerator,
+                Some(target_id),
+                requested_sample_rate,
+            );
+        }
+        InputSource::Disabled | InputSource::Capture(_) => {}
+    }
+
     let device = resolve_device(&enumerator, eCapture, device_id)?;
     let init = initialize_client_common(
         &device,
@@ -804,7 +1081,9 @@ pub fn open_capture_stream(
     Ok(ActiveCaptureStream {
         audio_client: init.audio_client,
         capture_client,
-        event: init.event,
+        event: Some(init.event),
+        keepalive: None,
+        is_loopback: false,
         format: init.format,
         channels: init.channels,
         sample_rate: init.sample_rate,
@@ -815,6 +1094,9 @@ pub fn open_capture_stream(
         fallback_reason: init.fallback_reason,
     })
 }
+
+#[cfg(test)]
+pub(crate) static LIVE_AUDIO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -859,5 +1141,85 @@ mod tests {
             assert!(!ep.id.is_empty());
             assert!(!ep.name.is_empty());
         }
+    }
+
+    #[test]
+    fn loopback_stream_delivers_packets_with_silent_keepalive() {
+        let _audio_guard = LIVE_AUDIO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComGuard::new_mta().expect("COM init");
+        let list = enumerate_endpoints().expect("enumerate");
+        if !list
+            .iter()
+            .any(|e| e.direction == ferric_common::EndpointDirection::Output)
+        {
+            // Headless CI machine with no active audio render endpoints: skip gracefully.
+            return;
+        }
+
+        let stream = match open_capture_stream(
+            Some(ferric_common::LOOPBACK_DEFAULT_ID),
+            AudioMode::Shared,
+            48_000,
+            128,
+            SampleType::Float32,
+            false,
+        ) {
+            Ok(s) => s,
+            Err(err) if err.contains("AUDCLNT_E_DEVICE_IN_USE") => {
+                eprintln!("Skipping live loopback test: default render device locked exclusively ({err})");
+                return;
+            }
+            Err(err) => panic!("open default loopback stream: {err}"),
+        };
+
+        assert!(stream.is_loopback);
+        assert_eq!(stream.mode, AudioMode::Shared);
+        assert!(stream.channels >= 1);
+        assert!(stream.keepalive.is_some());
+
+        unsafe { stream.audio_client.Start() }.expect("start loopback stream");
+
+        let mut total_frames = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < deadline && total_frames < 256 {
+            if let Some(ref ka) = stream.keepalive {
+                ka.pump_silence();
+            }
+            if let Some(ref ev) = stream.event {
+                unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(ev.raw(), 50);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            while let Ok(pkt) = unsafe { stream.capture_client.GetNextPacketSize() } {
+                if pkt == 0 {
+                    break;
+                }
+                let mut ptr = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                if unsafe {
+                    stream
+                        .capture_client
+                        .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
+                }
+                .is_ok()
+                {
+                    total_frames += frames as u64;
+                    let _ = unsafe { stream.capture_client.ReleaseBuffer(frames) };
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let _ = unsafe { stream.audio_client.Stop() };
+        assert!(
+            total_frames >= 256,
+            "expected silent keepalive to keep loopback delivering frames, got {total_frames}"
+        );
     }
 }

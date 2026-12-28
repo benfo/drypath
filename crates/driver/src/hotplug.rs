@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use ferric_common::win_com::create_device_enumerator;
+use ferric_common::{InputSource, parse_input_source};
 use windows::Win32::Foundation::{PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMNotificationClient,
@@ -77,6 +78,9 @@ fn opt_opt_id_eq(a: Option<&str>, b: Option<&str>) -> bool {
 /// Pure decision predicate determining whether an OS endpoint event affects our active or
 /// configured devices and therefore warrants a host `kAsioResetRequest`.
 pub fn should_trigger_reset(event: &DeviceEvent<'_>, watched: &WatchedEndpoints) -> bool {
+    let input_source = parse_input_source(watched.config_input_id.as_deref());
+    let configured_input_raw_id = input_source.raw_endpoint_id();
+
     match *event {
         DeviceEvent::StateChanged { device_id, active } => {
             if !active {
@@ -87,7 +91,7 @@ pub fn should_trigger_reset(event: &DeviceEvent<'_>, watched: &WatchedEndpoints)
                 // Explicitly configured device came back online while we weren't using it.
                 let preferred_out_returned = opt_id_eq(watched.config_output_id.as_deref(), device_id)
                     && !opt_id_eq(watched.active_output_id.as_deref(), device_id);
-                let preferred_in_returned = opt_id_eq(watched.config_input_id.as_deref(), device_id)
+                let preferred_in_returned = opt_id_eq(configured_input_raw_id, device_id)
                     && !opt_id_eq(watched.active_input_id.as_deref(), device_id);
                 preferred_out_returned || preferred_in_returned
             }
@@ -99,17 +103,21 @@ pub fn should_trigger_reset(event: &DeviceEvent<'_>, watched: &WatchedEndpoints)
         DeviceEvent::Added { device_id } => {
             let preferred_out_added = opt_id_eq(watched.config_output_id.as_deref(), device_id)
                 && !opt_id_eq(watched.active_output_id.as_deref(), device_id);
-            let preferred_in_added = opt_id_eq(watched.config_input_id.as_deref(), device_id)
+            let preferred_in_added = opt_id_eq(configured_input_raw_id, device_id)
                 && !opt_id_eq(watched.active_input_id.as_deref(), device_id);
             preferred_out_added || preferred_in_added
         }
         DeviceEvent::DefaultRenderChanged { new_default_id } => {
-            // Only follow Windows default playback changes when no specific output device is pinned.
-            watched.config_output_id.is_none()
-                && !opt_opt_id_eq(watched.active_output_id.as_deref(), new_default_id)
+            // Follow Windows default playback changes when output follows default OR loopback
+            // input is set to `loopback:default`.
+            let output_follows_default = watched.config_output_id.is_none()
+                && !opt_opt_id_eq(watched.active_output_id.as_deref(), new_default_id);
+            let loopback_follows_default = input_source == InputSource::LoopbackDefault
+                && !opt_opt_id_eq(watched.active_input_id.as_deref(), new_default_id);
+            output_follows_default || loopback_follows_default
         }
         DeviceEvent::DefaultCaptureChanged { .. } => {
-            // Capture is either disabled (`None`) or pinned to an explicit endpoint ID.
+            // Capture is either disabled (`None`), pinned to an explicit endpoint ID, or loopback.
             false
         }
         DeviceEvent::FormatChanged { device_id } => {
@@ -568,6 +576,41 @@ mod tests {
                 device_id: "usb-mic",
             },
             &pinned_fallback,
+        ));
+
+        // Loopback default follows Windows default render changes even if output is pinned
+        let loopback_default_watched = WatchedEndpoints {
+            config_output_id: Some("usb-dac".to_string()),
+            config_input_id: Some("loopback:default".to_string()),
+            active_output_id: Some("usb-dac".to_string()),
+            active_input_id: Some("speakers-A".to_string()),
+        };
+        assert!(should_trigger_reset(
+            &DeviceEvent::DefaultRenderChanged {
+                new_default_id: Some("speakers-B"),
+            },
+            &loopback_default_watched,
+        ));
+        assert!(!should_trigger_reset(
+            &DeviceEvent::DefaultRenderChanged {
+                new_default_id: Some("speakers-A"),
+            },
+            &loopback_default_watched,
+        ));
+
+        // Explicit loopback endpoint triggers reset when stripped raw ID reconnects
+        let loopback_pinned_watched = WatchedEndpoints {
+            config_output_id: Some("usb-dac".to_string()),
+            config_input_id: Some("loopback:hdmi-tv".to_string()),
+            active_output_id: Some("usb-dac".to_string()),
+            active_input_id: None,
+        };
+        assert!(should_trigger_reset(
+            &DeviceEvent::StateChanged {
+                device_id: "HDMI-TV",
+                active: true,
+            },
+            &loopback_pinned_watched,
         ));
     }
 

@@ -66,8 +66,8 @@ rasio/
   - `host_profiles`: `BTreeMap<String, HostProfileOverride>` (optional per-executable overrides under `[host_profiles."App.exe"]`, matched case-insensitively by `active_host`)
 - **IPC Protocol (Named Pipe: `\\.\pipe\ferric-audio-driver`):**
   - Framed length-prefixed JSON messages over overlapped Named Pipe I/O.
-  - Requests: `GetStatus`, `GetConfig`, `ListDevices`, `ApplyConfig(DriverConfig)`, `SubscribeTelemetry(bool)`
-  - Responses/Events: `Status { active_host, streaming, exclusive_released_for_idle, negotiated_mode, sample_rate, actual_period_frames, input_latency_ms, output_latency_ms, xruns, fallback_reason, active_profile }`, `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio }`, `Ack` / `Error(String)`
+  - Requests: `GetStatus`, `GetConfig`, `ListDevices`, `ApplyConfig(DriverConfig)`, `SubscribeTelemetry(bool)`, `ResetXruns`
+  - Responses/Events: `Status { active_host, streaming, exclusive_released_for_idle, negotiated_mode, sample_rate, actual_period_frames, input_latency_ms, output_latency_ms, output_engine_latency_ms, output_buffer_latency_ms, input_engine_latency_ms, input_buffer_latency_ms, drift_ring_latency_ms, drift_compensation_active, xruns, fallback_reason, active_profile }`, `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry { peak_in, peak_out, ring_fill_ratio, drift_ppm, ring_target_ratio }`, `Ack` / `Error(String)`
 
 ### 4.2 `crates/driver` (`cdylib` — Windows ASIO COM DLL)
 - **COM Exports & Registry:**
@@ -130,8 +130,8 @@ rasio/
    - [x] **P1:** Progressive-disclosure panel UX (output-only default stays minimal; `Advanced` drawer for tuning/diagnostics).
    - [x] **P1:** Opt-in Exclusive → Shared graceful fallback + inline Latency Advisor diagnostics.
    - [x] **P1:** Per-host automatic configuration profiles (keyed by host executable name).
-   - [ ] **P2:** WASAPI Loopback input (`AUDCLNT_STREAMFLAGS_LOOPBACK`) grouped inside the existing Input dropdown, with contextual hints only when selected.
-   - [ ] **P2:** Pro telemetry & test tools in `Advanced` (live clock-drift ppm, ring fill gauge, latency breakdown, resettable xruns, built-in test tone).
+   - [x] **P2:** WASAPI Loopback input (`AUDCLNT_STREAMFLAGS_LOOPBACK`) grouped inside the existing Input dropdown, with contextual hints only when selected.
+   - [x] **P2:** Pro telemetry & test tools in `Advanced` (live clock-drift ppm, ring fill gauge, latency breakdown, resettable xruns, built-in test tone).
    - [ ] **P3:** System tray companion (`tray-icon`) and optional `--tui` mode (`ratatui`).
 
 ---

@@ -9,10 +9,14 @@ use std::sync::{Arc, Mutex};
 use ferric_common::config::{config_path, load_config, save_config_to};
 use ferric_common::{
     AudioMode, DRIVER_NAME, DRIVER_VERSION, DriverConfig, DriverStatus, EndpointInfo,
-    PANEL_EXE_NAME, PANEL_WINDOW_TITLE, TelemetrySample,
+    PANEL_EXE_NAME, PANEL_WINDOW_TITLE, TEST_TONE_RELEASED_EVENT_NAME, TEST_TONE_STOP_EVENT_NAME,
+    TelemetrySample, format_loopback_input_id, parse_input_source,
 };
-use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
@@ -134,26 +138,42 @@ impl DriverState {
     }
 }
 
-fn expected_input_latency_frames(
+struct InputLatencyBreakdown {
+    engine_frames: u32,
+    buffer_frames: u32,
+    drift_ring_frames: u32,
+    total_frames: u32,
+}
+
+fn expected_input_latency_breakdown(
     config: &DriverConfig,
     asio_frames: u32,
     cap_profile: &DeviceProfile,
-) -> u32 {
-    let base = cap_profile.stream_latency_frames + cap_profile.preferred_period_frames;
-    if config.drift_compensation {
+) -> InputLatencyBreakdown {
+    let engine_frames = cap_profile.stream_latency_frames;
+    let buffer_frames = cap_profile.preferred_period_frames;
+    let drift_ring_frames = if config.drift_compensation {
         let ring_frames = recommended_ring_frames(
             cap_profile.sample_rate,
             asio_frames as usize,
             cap_profile.preferred_period_frames as usize,
         );
-        let target = recommended_target_frames(
+        recommended_target_frames(
             asio_frames as usize,
             cap_profile.preferred_period_frames as usize,
             ring_frames,
-        ) as u32;
-        base.saturating_add(target)
+        ) as u32
     } else {
-        base
+        0
+    };
+    let total_frames = engine_frames
+        .saturating_add(buffer_frames)
+        .saturating_add(drift_ring_frames);
+    InputLatencyBreakdown {
+        engine_frames,
+        buffer_frames,
+        drift_ring_frames,
+        total_frames,
     }
 }
 
@@ -259,16 +279,40 @@ impl IpcHandler for DriverIpcHandler {
         let actual_period = self.telemetry.actual_period_frames.load(Ordering::Acquire);
         let in_lat_frames = self.telemetry.input_latency_frames.load(Ordering::Acquire);
         let out_lat_frames = self.telemetry.output_latency_frames.load(Ordering::Acquire);
+        let out_eng_frames = self
+            .telemetry
+            .output_engine_latency_frames
+            .load(Ordering::Acquire);
+        let out_buf_frames = self
+            .telemetry
+            .output_buffer_latency_frames
+            .load(Ordering::Acquire);
+        let in_eng_frames = self
+            .telemetry
+            .input_engine_latency_frames
+            .load(Ordering::Acquire);
+        let in_buf_frames = self
+            .telemetry
+            .input_buffer_latency_frames
+            .load(Ordering::Acquire);
+        let drift_ring_frames = self
+            .telemetry
+            .drift_ring_latency_frames
+            .load(Ordering::Acquire);
+        let drift_comp_active = self
+            .telemetry
+            .drift_compensation_active
+            .load(Ordering::Acquire);
         let xruns = self.telemetry.xruns.load(Ordering::Relaxed);
         let exclusive_released_for_idle = self
             .telemetry
             .exclusive_released_for_idle
             .load(Ordering::Acquire);
         let runtime_mode = self.telemetry.runtime_mode();
-        let fallback_reason = self.telemetry.fallback_reason();
+        let runtime_fallback = self.telemetry.fallback_reason();
         let runtime_rate = self.telemetry.active_sample_rate.load(Ordering::Acquire);
 
-        let (profile_mode, state_rate, fallback_period, active_profile) = self
+        let (profile_mode, profile_fallback, state_rate, fallback_period, active_profile) = self
             .state
             .lock()
             .map(|s| {
@@ -277,13 +321,18 @@ impl IpcHandler for DriverIpcHandler {
                     .as_ref()
                     .map(|p| p.negotiated_mode)
                     .unwrap_or(s.config.mode);
+                let fb = s
+                    .render_profile
+                    .as_ref()
+                    .and_then(|p| p.fallback_reason);
                 let rate = s.sample_rate.round().max(1.0) as u32;
                 let period = s.buffer_size.max(0) as u32;
-                (mode, rate, period, s.active_profile.clone())
+                (mode, fb, rate, period, s.active_profile.clone())
             })
-            .unwrap_or((AudioMode::Shared, 48_000, 128, None));
+            .unwrap_or((AudioMode::Shared, None, 48_000, 128, None));
 
         let negotiated_mode = runtime_mode.unwrap_or(profile_mode);
+        let fallback_reason = runtime_fallback.or(profile_fallback);
         let sample_rate = if runtime_rate > 0 {
             runtime_rate
         } else {
@@ -295,6 +344,7 @@ impl IpcHandler for DriverIpcHandler {
             fallback_period
         };
         let rate_f = (sample_rate.max(1)) as f32;
+        let frames_ms = |f: u32| (f as f32) * 1000.0 / rate_f;
 
         DriverStatus {
             active_host: self.host_name.clone(),
@@ -302,12 +352,18 @@ impl IpcHandler for DriverIpcHandler {
             negotiated_mode,
             sample_rate,
             actual_period_frames,
-            input_latency_ms: (in_lat_frames as f32) * 1000.0 / rate_f,
-            output_latency_ms: (out_lat_frames as f32) * 1000.0 / rate_f,
+            input_latency_ms: frames_ms(in_lat_frames),
+            output_latency_ms: frames_ms(out_lat_frames),
             xruns,
             exclusive_released_for_idle,
             fallback_reason,
             active_profile,
+            output_engine_latency_ms: frames_ms(out_eng_frames),
+            output_buffer_latency_ms: frames_ms(out_buf_frames),
+            input_engine_latency_ms: frames_ms(in_eng_frames),
+            input_buffer_latency_ms: frames_ms(in_buf_frames),
+            drift_ring_latency_ms: frames_ms(drift_ring_frames),
+            drift_compensation_active: drift_comp_active,
         }
     }
 
@@ -368,7 +424,13 @@ impl IpcHandler for DriverIpcHandler {
             peak_in: self.telemetry.peak_in(),
             peak_out: self.telemetry.peak_out(),
             ring_fill_ratio: self.telemetry.ring_fill_ratio(),
+            drift_ppm: self.telemetry.drift_ppm(),
+            ring_target_ratio: self.telemetry.ring_target_ratio(),
         }
+    }
+
+    fn reset_xruns(&self) {
+        self.telemetry.reset_xruns();
     }
 }
 
@@ -400,6 +462,12 @@ fn refresh_profiles_unlocked(
             telemetry
                 .actual_period_frames
                 .store(profile.preferred_period_frames, Ordering::Release);
+            telemetry
+                .output_engine_latency_frames
+                .store(profile.stream_latency_frames, Ordering::Release);
+            telemetry
+                .output_buffer_latency_frames
+                .store(profile.preferred_period_frames, Ordering::Release);
             telemetry.output_latency_frames.store(
                 profile.stream_latency_frames + profile.preferred_period_frames,
                 Ordering::Release,
@@ -409,14 +477,38 @@ fn refresh_profiles_unlocked(
         match capture_res {
             Ok(Some(cap)) => {
                 let asio_frames = state.buffer_size.max(1) as u32;
-                telemetry.input_latency_frames.store(
-                    expected_input_latency_frames(&effective_config, asio_frames, &cap),
-                    Ordering::Release,
-                );
+                let brk = expected_input_latency_breakdown(&effective_config, asio_frames, &cap);
+                telemetry
+                    .input_engine_latency_frames
+                    .store(brk.engine_frames, Ordering::Release);
+                telemetry
+                    .input_buffer_latency_frames
+                    .store(brk.buffer_frames, Ordering::Release);
+                telemetry
+                    .drift_ring_latency_frames
+                    .store(brk.drift_ring_frames, Ordering::Release);
+                telemetry
+                    .input_latency_frames
+                    .store(brk.total_frames, Ordering::Release);
+                telemetry
+                    .drift_compensation_active
+                    .store(effective_config.drift_compensation, Ordering::Release);
                 state.capture_profile = Some(cap);
             }
             Ok(None) | Err(_) => {
                 telemetry.input_latency_frames.store(0, Ordering::Release);
+                telemetry
+                    .input_engine_latency_frames
+                    .store(0, Ordering::Release);
+                telemetry
+                    .input_buffer_latency_frames
+                    .store(0, Ordering::Release);
+                telemetry
+                    .drift_ring_latency_frames
+                    .store(0, Ordering::Release);
+                telemetry
+                    .drift_compensation_active
+                    .store(false, Ordering::Release);
                 state.capture_profile = None;
             }
         }
@@ -642,12 +734,45 @@ unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
     })
 }
 
+/// If `ferric-panel.exe` is currently playing a direct-WASAPI Test Tone, signals it to stop
+/// immediately and waits briefly for its WASAPI handles to drop so the ASIO host can acquire
+/// Exclusive mode cleanly without hitting `AUDCLNT_E_DEVICE_IN_USE`.
+///
+/// Returns `true` if an active panel Test Tone was signaled.
+fn preempt_panel_test_tone() -> bool {
+    let stop_w: Vec<u16> = TEST_TONE_STOP_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(stop_ev) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(stop_w.as_ptr())) })
+    else {
+        return false;
+    };
+    let _ = unsafe { SetEvent(stop_ev) };
+    let _ = unsafe { CloseHandle(stop_ev) };
+
+    let rel_w: Vec<u16> = TEST_TONE_RELEASED_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if let Ok(rel_ev) =
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(rel_w.as_ptr())) }
+    {
+        let _ = unsafe { WaitForSingleObject(rel_ev, 250) };
+        let _ = unsafe { CloseHandle(rel_ev) };
+    }
+    // Brief grace window for Windows' AudioSrv to finalize cross-process Exclusive teardown.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    true
+}
+
 unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) -> AsioBool {
     ffi_guard(ASIO_FALSE, || {
         let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
             return ASIO_FALSE;
         };
         driver.stop_engine_unlocked();
+        preempt_panel_test_tone();
 
         let host_name = driver
             .state
@@ -682,6 +807,14 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
                     .telemetry
                     .actual_period_frames
                     .store(render_profile.preferred_period_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .output_engine_latency_frames
+                    .store(render_profile.stream_latency_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .output_buffer_latency_frames
+                    .store(render_profile.preferred_period_frames, Ordering::Release);
                 driver.telemetry.output_latency_frames.store(
                     render_profile.stream_latency_frames + render_profile.preferred_period_frames,
                     Ordering::Release,
@@ -698,19 +831,69 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
         match capture_res {
             Ok(Some(cap_profile)) => {
                 let asio_frames = state.buffer_size.max(1) as u32;
-                driver.telemetry.input_latency_frames.store(
-                    expected_input_latency_frames(&state.config, asio_frames, &cap_profile),
-                    Ordering::Release,
-                );
+                let brk =
+                    expected_input_latency_breakdown(&state.config, asio_frames, &cap_profile);
+                driver
+                    .telemetry
+                    .input_engine_latency_frames
+                    .store(brk.engine_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_buffer_latency_frames
+                    .store(brk.buffer_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_ring_latency_frames
+                    .store(brk.drift_ring_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_latency_frames
+                    .store(brk.total_frames, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_compensation_active
+                    .store(state.config.drift_compensation, Ordering::Release);
                 state.capture_profile = Some(cap_profile);
             }
             Ok(None) => {
                 driver.telemetry.input_latency_frames.store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_engine_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_buffer_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_ring_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_compensation_active
+                    .store(false, Ordering::Release);
                 state.capture_profile = None;
             }
             Err(err) => {
                 // Non-fatal: disable capture if configured input device is unavailable, still allow playback.
                 driver.telemetry.input_latency_frames.store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_engine_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .input_buffer_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_ring_latency_frames
+                    .store(0, Ordering::Release);
+                driver
+                    .telemetry
+                    .drift_compensation_active
+                    .store(false, Ordering::Release);
                 state.capture_profile = None;
                 state.set_error(format!("Capture disabled: {err}"));
             }
@@ -783,10 +966,17 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
             };
             let output_device_id = Some(render_profile.device_id.clone());
             let output_channels = render_profile.channels;
-            let input_device_id = state
-                .capture_profile
-                .as_ref()
-                .map(|p| p.device_id.clone());
+            let render_mode = render_profile.negotiated_mode;
+            let forced_fallback_reason = render_profile.fallback_reason;
+            let is_loopback_input =
+                parse_input_source(state.config.input_device_id.as_deref()).is_loopback();
+            let input_device_id = state.capture_profile.as_ref().map(|p| {
+                if is_loopback_input {
+                    format_loopback_input_id(Some(&p.device_id))
+                } else {
+                    p.device_id.clone()
+                }
+            });
             let input_channels = state
                 .capture_profile
                 .as_ref()
@@ -807,7 +997,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
                 .collect();
 
             EngineStartParams {
-                mode: state.config.mode,
+                mode: render_mode,
                 output_device_id,
                 input_device_id,
                 sample_rate: state.sample_rate.round() as u32,
@@ -819,6 +1009,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
                 auto_release_exclusive: state.config.auto_release_exclusive,
                 auto_release_idle_ms: state.config.auto_release_idle_ms,
                 exclusive_fallback_to_shared: state.config.exclusive_fallback_to_shared,
+                forced_fallback_reason,
                 bindings,
                 callbacks,
                 telemetry: Arc::clone(&driver.telemetry),
@@ -826,8 +1017,13 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
             }
         };
 
+        // Ensure any in-panel Test Tone started while idle releases WASAPI before we open it.
+        let preempted_tone = preempt_panel_test_tone();
+
         // Start audio threads outside the mutex so host callbacks never contend with `state`.
-        match AudioEngine::start(start_params) {
+        let start_res = AudioEngine::start(start_params);
+        let _ = preempted_tone;
+        match start_res {
             Ok(engine) => {
                 if let Ok(mut state) = driver.state.lock() {
                     state.engine = Some(engine);
@@ -964,11 +1160,9 @@ unsafe extern "system" fn asio_can_sample_rate(
             let Some(profile) = &state.render_profile else {
                 return ASE_NOT_PRESENT;
             };
-            (
-                state.config.clone(),
-                profile.device_id.clone(),
-                profile.sample_rate,
-            )
+            let mut eff_config = state.config.clone();
+            eff_config.mode = profile.negotiated_mode;
+            (eff_config, profile.device_id.clone(), profile.sample_rate)
         };
 
         let req_rate = sample_rate.round() as u32;
@@ -1141,8 +1335,14 @@ unsafe extern "system" fn asio_get_channel_info(
             (2, 1) => " (R)",
             _ => "",
         };
+        let is_loopback_input =
+            parse_input_source(state.config.input_device_id.as_deref()).is_loopback();
         let label = if is_input {
-            format!("Ferric In {}{}", ch.channel + 1, suffix)
+            if is_loopback_input {
+                format!("Loopback {}{}", ch.channel + 1, suffix)
+            } else {
+                format!("Ferric In {}{}", ch.channel + 1, suffix)
+            }
         } else {
             format!("Ferric Out {}{}", ch.channel + 1, suffix)
         };
@@ -1301,6 +1501,9 @@ mod tests {
 
     #[test]
     fn com_lifecycle_and_live_wasapi_stream_smoke_test() {
+        let _audio_guard = crate::wasapi::LIVE_AUDIO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         CALLBACK_COUNT.store(0, Ordering::Relaxed);
 
         // 1. Obtain IClassFactory via DllGetClassObject

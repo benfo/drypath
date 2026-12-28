@@ -19,6 +19,8 @@ pub enum ExclusiveFallbackReason {
     DeviceInUse,
     /// Exclusive mode is disabled for this endpoint in Windows Sound Settings (`AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`).
     ExclusiveNotAllowed,
+    /// Loopback capture targets the same playback endpoint as output, which Windows requires to run in Shared Mode.
+    LoopbackRequiresShared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,18 @@ pub struct DriverStatus {
     pub fallback_reason: Option<ExclusiveFallbackReason>,
     #[serde(default)]
     pub active_profile: Option<String>,
+    #[serde(default)]
+    pub output_engine_latency_ms: f32,
+    #[serde(default)]
+    pub output_buffer_latency_ms: f32,
+    #[serde(default)]
+    pub input_engine_latency_ms: f32,
+    #[serde(default)]
+    pub input_buffer_latency_ms: f32,
+    #[serde(default)]
+    pub drift_ring_latency_ms: f32,
+    #[serde(default)]
+    pub drift_compensation_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -57,6 +71,10 @@ pub struct TelemetrySample {
     pub peak_in: f32,
     pub peak_out: f32,
     pub ring_fill_ratio: f32,
+    #[serde(default)]
+    pub drift_ppm: f32,
+    #[serde(default)]
+    pub ring_target_ratio: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +84,7 @@ pub enum IpcRequest {
     ListDevices,
     ApplyConfig(DriverConfig),
     SubscribeTelemetry(bool),
+    ResetXruns,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

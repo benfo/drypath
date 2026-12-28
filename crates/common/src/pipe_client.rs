@@ -156,6 +156,17 @@ impl IpcClient {
             )),
         }
     }
+
+    pub fn reset_xruns(&mut self) -> io::Result<()> {
+        match self.request(&IpcRequest::ResetXruns)? {
+            IpcResponse::Ack => Ok(()),
+            IpcResponse::Error(msg) => Err(io::Error::other(msg)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unexpected response to ResetXruns: {other:?}"),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

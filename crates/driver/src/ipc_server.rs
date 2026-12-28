@@ -42,6 +42,7 @@ pub trait IpcHandler: Send + Sync + 'static {
     fn list_devices(&self) -> Result<Vec<EndpointInfo>, String>;
     fn apply_config(&self, config: DriverConfig) -> Result<(), String>;
     fn telemetry_sample(&self) -> TelemetrySample;
+    fn reset_xruns(&self);
 }
 
 /// Running Named Pipe IPC server that cleanly shuts down on `stop()` or `Drop`.
@@ -488,6 +489,10 @@ fn handle_client(
                 subscribed_telemetry = enable;
                 IpcResponse::Ack
             }
+            IpcRequest::ResetXruns => {
+                handler.reset_xruns();
+                IpcResponse::Ack
+            }
         };
 
         if !write_response(pipe.raw(), &stop_event, &write_event, &response) {
@@ -521,6 +526,7 @@ mod tests {
     struct MockHandler {
         config: Mutex<DriverConfig>,
         applied_count: AtomicU64,
+        xruns: AtomicU64,
     }
 
     impl MockHandler {
@@ -528,6 +534,7 @@ mod tests {
             Self {
                 config: Mutex::new(DriverConfig::default()),
                 applied_count: AtomicU64::new(0),
+                xruns: AtomicU64::new(3),
             }
         }
     }
@@ -543,10 +550,16 @@ mod tests {
                 actual_period_frames: cfg.buffer_frames,
                 input_latency_ms: 2.5,
                 output_latency_ms: 4.0,
-                xruns: 1,
+                xruns: self.xruns.load(Ordering::Relaxed),
                 exclusive_released_for_idle: false,
                 fallback_reason: None,
                 active_profile: None,
+                output_engine_latency_ms: 1.33,
+                output_buffer_latency_ms: 2.67,
+                input_engine_latency_ms: 1.0,
+                input_buffer_latency_ms: 1.5,
+                drift_ring_latency_ms: 0.0,
+                drift_compensation_active: false,
             }
         }
 
@@ -579,7 +592,13 @@ mod tests {
                 peak_in: 0.25,
                 peak_out: 0.75,
                 ring_fill_ratio: 0.5,
+                drift_ppm: -12.5,
+                ring_target_ratio: 0.25,
             }
+        }
+
+        fn reset_xruns(&self) {
+            self.xruns.store(0, Ordering::Relaxed);
         }
     }
 
@@ -651,7 +670,11 @@ mod tests {
         }
 
         let status = client.get_status().expect("get_status after unsubscribe");
-        assert_eq!(status.xruns, 1);
+        assert_eq!(status.xruns, 3);
+
+        client.reset_xruns().expect("reset_xruns");
+        let status_after = client.get_status().expect("get_status after reset_xruns");
+        assert_eq!(status_after.xruns, 0);
 
         // Leave client open while stopping server to verify clean overlapped cancellation!
         server.stop();

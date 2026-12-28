@@ -63,10 +63,18 @@ pub struct SharedTelemetry {
     pub peak_in_bits: AtomicU32,
     pub peak_out_bits: AtomicU32,
     pub ring_fill_ratio_bits: AtomicU32,
+    pub ring_target_ratio_bits: AtomicU32,
+    pub drift_ppm_bits: AtomicU32,
     pub actual_period_frames: AtomicU32,
     pub active_sample_rate: AtomicU32,
     pub input_latency_frames: AtomicU32,
     pub output_latency_frames: AtomicU32,
+    pub output_engine_latency_frames: AtomicU32,
+    pub output_buffer_latency_frames: AtomicU32,
+    pub input_engine_latency_frames: AtomicU32,
+    pub input_buffer_latency_frames: AtomicU32,
+    pub drift_ring_latency_frames: AtomicU32,
+    pub drift_compensation_active: AtomicBool,
     pub exclusive_released_for_idle: AtomicBool,
     pub running: AtomicBool,
     runtime_mode_raw: AtomicU8,
@@ -74,6 +82,10 @@ pub struct SharedTelemetry {
 }
 
 impl SharedTelemetry {
+    pub fn reset_xruns(&self) {
+        self.xruns.store(0, Ordering::Relaxed);
+    }
+
     pub fn set_peak_out(&self, peak: f32) {
         self.peak_out_bits.store(peak.to_bits(), Ordering::Relaxed);
     }
@@ -87,6 +99,17 @@ impl SharedTelemetry {
             .store(ratio.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    pub fn set_ring_target_ratio(&self, ratio: f32) {
+        self.ring_target_ratio_bits
+            .store(ratio.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_drift_ppm(&self, ppm: f32) {
+        let finite = if ppm.is_finite() { ppm } else { 0.0 };
+        self.drift_ppm_bits
+            .store(finite.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn peak_out(&self) -> f32 {
         f32::from_bits(self.peak_out_bits.load(Ordering::Relaxed))
     }
@@ -97,6 +120,14 @@ impl SharedTelemetry {
 
     pub fn ring_fill_ratio(&self) -> f32 {
         f32::from_bits(self.ring_fill_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn ring_target_ratio(&self) -> f32 {
+        f32::from_bits(self.ring_target_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn drift_ppm(&self) -> f32 {
+        f32::from_bits(self.drift_ppm_bits.load(Ordering::Relaxed))
     }
 
     pub fn set_runtime_mode(&self, mode: Option<AudioMode>) {
@@ -121,6 +152,7 @@ impl SharedTelemetry {
             None => 0,
             Some(ExclusiveFallbackReason::DeviceInUse) => 1,
             Some(ExclusiveFallbackReason::ExclusiveNotAllowed) => 2,
+            Some(ExclusiveFallbackReason::LoopbackRequiresShared) => 3,
         };
         self.fallback_reason_raw.store(code, Ordering::Release);
     }
@@ -129,6 +161,7 @@ impl SharedTelemetry {
         match self.fallback_reason_raw.load(Ordering::Acquire) {
             1 => Some(ExclusiveFallbackReason::DeviceInUse),
             2 => Some(ExclusiveFallbackReason::ExclusiveNotAllowed),
+            3 => Some(ExclusiveFallbackReason::LoopbackRequiresShared),
             _ => None,
         }
     }
@@ -161,6 +194,7 @@ pub struct EngineStartParams {
     pub auto_release_exclusive: bool,
     pub auto_release_idle_ms: u32,
     pub exclusive_fallback_to_shared: bool,
+    pub forced_fallback_reason: Option<ExclusiveFallbackReason>,
     pub bindings: Vec<ChannelBinding>,
     pub callbacks: AsioCallbacks,
     pub telemetry: Arc<SharedTelemetry>,
@@ -263,7 +297,7 @@ fn now_ns(qpc_freq: u64) -> u64 {
 }
 
 struct CaptureStartupInfo {
-    input_latency_frames: u32,
+    engine_latency_frames: u32,
     period_frames: u32,
 }
 
@@ -359,10 +393,27 @@ impl AudioEngine {
             } else {
                 0
             };
+            let target_ratio = (drift_target_frames as f32) / (ring_frames.max(1) as f32);
+            telemetry
+                .input_engine_latency_frames
+                .store(cap_info.engine_latency_frames, Ordering::Release);
+            telemetry
+                .input_buffer_latency_frames
+                .store(cap_info.period_frames, Ordering::Release);
+            telemetry
+                .drift_ring_latency_frames
+                .store(drift_target_frames, Ordering::Release);
             telemetry.input_latency_frames.store(
-                cap_info.input_latency_frames.saturating_add(drift_target_frames),
+                cap_info
+                    .engine_latency_frames
+                    .saturating_add(cap_info.period_frames)
+                    .saturating_add(drift_target_frames),
                 Ordering::Release,
             );
+            telemetry.set_ring_target_ratio(target_ratio);
+            telemetry
+                .drift_compensation_active
+                .store(params.drift_compensation, Ordering::Release);
 
             (
                 Some(handle),
@@ -374,6 +425,20 @@ impl AudioEngine {
             )
         } else {
             telemetry.input_latency_frames.store(0, Ordering::Release);
+            telemetry
+                .input_engine_latency_frames
+                .store(0, Ordering::Release);
+            telemetry
+                .input_buffer_latency_frames
+                .store(0, Ordering::Release);
+            telemetry
+                .drift_ring_latency_frames
+                .store(0, Ordering::Release);
+            telemetry.set_ring_target_ratio(0.0);
+            telemetry.set_drift_ppm(0.0);
+            telemetry
+                .drift_compensation_active
+                .store(false, Ordering::Release);
             (None, None)
         };
 
@@ -437,6 +502,11 @@ impl AudioEngine {
         self.telemetry.set_peak_out(0.0);
         self.telemetry.set_peak_in(0.0);
         self.telemetry.set_ring_fill_ratio(0.0);
+        self.telemetry.set_ring_target_ratio(0.0);
+        self.telemetry.set_drift_ppm(0.0);
+        self.telemetry
+            .drift_compensation_active
+            .store(false, Ordering::Release);
         self.telemetry
             .exclusive_released_for_idle
             .store(false, Ordering::Release);
@@ -492,24 +562,42 @@ fn capture_thread_main(
         return;
     }
 
-    let input_latency_frames = stream.stream_latency_frames + stream.period_frames;
     let _ = startup_tx.send(Ok(CaptureStartupInfo {
-        input_latency_frames,
+        engine_latency_frames: stream.stream_latency_frames,
         period_frames: stream.period_frames,
     }));
 
     let channels = stream.channels as usize;
     let bps = stream.format.bytes_per_sample();
-    let handles = [stop_event.raw(), stream.event.raw()];
+    let timer = stream.event.is_none().then(HighResTimer::new);
+    let poll_hns = frames_to_hns((stream.period_frames / 2).max(32), stream.sample_rate);
 
     'capture_loop: loop {
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, 200) };
-        if wait == WAIT_OBJECT_0 {
-            break;
+        if let Some(ref ka) = stream.keepalive {
+            ka.pump_silence();
         }
-        if wait != WAIT_OBJECT_0.0.checked_add(1).map(windows::Win32::Foundation::WAIT_EVENT).unwrap_or(WAIT_TIMEOUT)
-            && wait != WAIT_TIMEOUT
-        {
+
+        if let Some(ref ev) = stream.event {
+            let handles = [stop_event.raw(), ev.raw()];
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, 200) };
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait
+                != WAIT_OBJECT_0
+                    .0
+                    .checked_add(1)
+                    .map(windows::Win32::Foundation::WAIT_EVENT)
+                    .unwrap_or(WAIT_TIMEOUT)
+                && wait != WAIT_TIMEOUT
+            {
+                break;
+            }
+        } else if let Some(ref t) = timer {
+            if t.wait_or_stop(&stop_event, poll_hns) {
+                break;
+            }
+        } else {
             break;
         }
 
@@ -813,6 +901,9 @@ impl RenderContext {
             self.params
                 .telemetry
                 .set_ring_fill_ratio(stats.ring_fill_ratio);
+            self.params
+                .telemetry
+                .set_drift_ppm(((stats.ratio - 1.0) * 1_000_000.0) as f32);
             if stats.xrun {
                 self.params.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
             }
@@ -941,6 +1032,14 @@ impl RenderContext {
                 self.params
                     .telemetry
                     .actual_period_frames
+                    .store(reopened.period_frames, Ordering::Release);
+                self.params
+                    .telemetry
+                    .output_engine_latency_frames
+                    .store(reopened.stream_latency_frames, Ordering::Release);
+                self.params
+                    .telemetry
+                    .output_buffer_latency_frames
                     .store(reopened.period_frames, Ordering::Release);
                 self.params.telemetry.output_latency_frames.store(
                     reopened.stream_latency_frames + reopened.period_frames,
@@ -1209,12 +1308,13 @@ fn render_thread_main(
     let high_res_timer = HighResTimer::new();
 
     let out_latency = active_stream.stream_latency_frames + active_stream.period_frames;
+    let fallback_reason = active_stream
+        .fallback_reason
+        .or(params.forced_fallback_reason);
     params
         .telemetry
         .set_runtime_mode(Some(active_stream.mode));
-    params
-        .telemetry
-        .set_fallback_reason(active_stream.fallback_reason);
+    params.telemetry.set_fallback_reason(fallback_reason);
     params
         .telemetry
         .active_sample_rate
@@ -1222,6 +1322,14 @@ fn render_thread_main(
     params
         .telemetry
         .actual_period_frames
+        .store(active_stream.period_frames, Ordering::Release);
+    params
+        .telemetry
+        .output_engine_latency_frames
+        .store(active_stream.stream_latency_frames, Ordering::Release);
+    params
+        .telemetry
+        .output_buffer_latency_frames
         .store(active_stream.period_frames, Ordering::Release);
     params
         .telemetry

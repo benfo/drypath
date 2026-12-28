@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use eframe::egui;
+use ferric_common::DriverStatus;
 
 use crate::theme;
 
@@ -172,6 +173,202 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
                     .color(db_color),
             ),
         );
+    });
+}
+
+/// Draws a horizontal capture ring fill gauge (`0%..=100%`) with a target fill marker tick.
+pub fn draw_ring_fill_gauge(
+    ui: &mut egui::Ui,
+    fill_ratio: f32,
+    target_ratio: f32,
+    active: bool,
+) {
+    let p = theme::palette(ui);
+    let fill = fill_ratio.clamp(0.0, 1.0);
+    let target = target_ratio.clamp(0.0, 1.0);
+
+    ui.horizontal(|ui| {
+        let bar_w = (ui.available_width() - 62.0).max(100.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+
+        let painter = ui.painter_at(rect);
+        let rounding = egui::CornerRadius::same(2);
+        painter.rect_filled(rect, rounding, p.bg_track);
+
+        if active {
+            let inner = rect.shrink(1.0);
+            let bar_color = if fill < 0.04 || fill > 0.92 {
+                p.error
+            } else if (target > 0.0 && fill < target * 0.45) || fill > 0.80 {
+                p.warning
+            } else {
+                p.success
+            };
+
+            if fill > 0.005 {
+                let r = egui::Rect::from_min_max(
+                    inner.min,
+                    egui::pos2(inner.min.x + inner.width() * fill, inner.max.y),
+                );
+                painter.rect_filled(r, 1, bar_color);
+            }
+
+            if target > 0.01 && target < 0.99 {
+                let x = (inner.min.x + inner.width() * target)
+                    .clamp(inner.min.x + 1.0, inner.max.x - 1.0);
+                painter.line_segment(
+                    [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+                    egui::Stroke::new(2.0, p.fg_primary),
+                );
+            }
+        }
+
+        painter.rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        if active {
+            let tooltip = if target > 0.01 {
+                format!(
+                    "Capture ring fill: {:.0}% (target {:.0}%)",
+                    fill * 100.0,
+                    target * 100.0
+                )
+            } else {
+                format!("Capture ring fill: {:.0}%", fill * 100.0)
+            };
+            resp.on_hover_text(tooltip);
+        }
+
+        let (label_text, label_color) = if !active {
+            ("idle".to_string(), p.fg_muted)
+        } else {
+            (format!("{:.0}%", fill * 100.0), p.fg_secondary)
+        };
+        ui.add_sized(
+            [52.0, 16.0],
+            egui::Label::new(
+                egui::RichText::new(label_text)
+                    .monospace()
+                    .small()
+                    .color(label_color),
+            ),
+        );
+    });
+}
+
+/// Draws a stacked horizontal latency breakdown bar (`Engine` + `Buffer` [+ `Drift Ring`])
+/// with a compact color-coded legend underneath.
+pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_input: bool) {
+    let p = theme::palette(ui);
+
+    let (engine_ms, buffer_ms, drift_ms) = if has_input {
+        (
+            (status.output_engine_latency_ms + status.input_engine_latency_ms).max(0.0),
+            (status.output_buffer_latency_ms + status.input_buffer_latency_ms).max(0.0),
+            status.drift_ring_latency_ms.max(0.0),
+        )
+    } else {
+        (
+            status.output_engine_latency_ms.max(0.0),
+            status.output_buffer_latency_ms.max(0.0),
+            0.0,
+        )
+    };
+
+    let mut total_ms = engine_ms + buffer_ms + drift_ms;
+    // Graceful fallback if connected to an older driver DLL that didn't populate breakdown fields.
+    let (engine_ms, buffer_ms, drift_ms) = if total_ms <= 0.001 {
+        let fallback_total = if has_input {
+            status.output_latency_ms + status.input_latency_ms
+        } else {
+            status.output_latency_ms
+        }
+        .max(0.0);
+        total_ms = fallback_total;
+        (0.0, fallback_total, 0.0)
+    } else {
+        (engine_ms, buffer_ms, drift_ms)
+    };
+
+    let bar_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let rounding = egui::CornerRadius::same(2);
+    painter.rect_filled(rect, rounding, p.bg_track);
+
+    if total_ms > 0.001 {
+        let inner = rect.shrink(1.0);
+        let mut x = inner.min.x;
+        let segments = [
+            (engine_ms, p.info),
+            (buffer_ms, p.accent),
+            (drift_ms, p.warning),
+        ];
+        for (ms, color) in segments {
+            if ms <= 0.001 {
+                continue;
+            }
+            let frac = (ms / total_ms).clamp(0.0, 1.0);
+            let seg_w = (inner.width() * frac).max(2.0);
+            let x_end = (x + seg_w).min(inner.max.x);
+            if x_end > x {
+                let seg_rect = egui::Rect::from_min_max(
+                    egui::pos2(x, inner.min.y),
+                    egui::pos2(x_end, inner.max.y),
+                );
+                painter.rect_filled(seg_rect, 1, color);
+                x = x_end;
+            }
+        }
+    }
+
+    painter.rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let tooltip = if has_input {
+        format!(
+            "Round-Trip: {total_ms:.2} ms\nOut Engine: {:.2} ms  |  Out Buffer: {:.2} ms\nIn Engine: {:.2} ms  |  In Buffer: {:.2} ms\nDrift Ring: {:.2} ms",
+            status.output_engine_latency_ms,
+            status.output_buffer_latency_ms,
+            status.input_engine_latency_ms,
+            status.input_buffer_latency_ms,
+            status.drift_ring_latency_ms,
+        )
+    } else {
+        format!(
+            "Output Total: {total_ms:.2} ms\nWASAPI Engine: {engine_ms:.2} ms\nASIO Buffer: {buffer_ms:.2} ms"
+        )
+    };
+    resp.on_hover_text(tooltip);
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        draw_legend_item(ui, p.info, &format!("Engine {engine_ms:.2} ms"));
+        draw_legend_item(ui, p.accent, &format!("Buffer {buffer_ms:.2} ms"));
+        if has_input && (drift_ms > 0.001 || status.drift_compensation_active) {
+            draw_legend_item(ui, p.warning, &format!("Drift Ring {drift_ms:.2} ms"));
+        }
+        ui.weak(format!("(Total {total_ms:.2} ms)"));
+    });
+}
+
+fn draw_legend_item(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(dot, egui::CornerRadius::same(2), color);
+        ui.label(egui::RichText::new(text).small().color(p.fg_secondary));
     });
 }
 

@@ -24,6 +24,7 @@ const COMMAND_POLL_SLICE: Duration = Duration::from_millis(100);
 pub enum PanelCommand {
     RefreshDevices,
     ApplyConfig(DriverConfig),
+    ResetXruns,
     Shutdown,
 }
 
@@ -274,6 +275,30 @@ fn worker_main(
                             &ctx,
                             PanelEvent::ApplyResult(Err(format!("Failed to save config: {err}"))),
                         ),
+                    }
+                }
+            }
+            Ok(PanelCommand::ResetXruns) => {
+                if let Some(c) = client.as_mut() {
+                    match c.reset_xruns() {
+                        Ok(()) => {
+                            if let Ok(status) = c.get_status() {
+                                emit(&event_tx, &ctx, PanelEvent::StatusUpdated(status));
+                            }
+                        }
+                        Err(err) => {
+                            if c.get_status().is_err() {
+                                disconnect_now = true;
+                            } else {
+                                emit(
+                                    &event_tx,
+                                    &ctx,
+                                    PanelEvent::ApplyResult(Err(format!(
+                                        "Could not reset xruns (driver DLL may need rebuild): {err}"
+                                    ))),
+                                );
+                            }
+                        }
                     }
                 }
             }

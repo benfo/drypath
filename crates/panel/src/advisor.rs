@@ -7,7 +7,8 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 use ferric_common::{
-    AudioMode, DriverConfig, DriverStatus, EndpointInfo, ExclusiveFallbackReason,
+    AudioMode, DriverConfig, DriverStatus, EndpointDirection, EndpointInfo,
+    ExclusiveFallbackReason, InputSource, parse_input_source,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -27,6 +28,84 @@ pub struct LatencyAdvice {
     pub message: String,
     pub suggest_exclusive: bool,
     pub open_classic_sound_cpl: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackHint {
+    pub severity: AdviceSeverity,
+    pub title: String,
+    pub message: String,
+    pub same_device: bool,
+    pub suggest_shared: bool,
+}
+
+fn resolve_output_endpoint_id<'a>(
+    output_device_id: Option<&'a str>,
+    devices: &'a [EndpointInfo],
+) -> Option<&'a str> {
+    match output_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) if !id.eq_ignore_ascii_case("default") => Some(id),
+        _ => devices
+            .iter()
+            .find(|d| d.direction == EndpointDirection::Output && d.is_default)
+            .map(|d| d.id.as_str()),
+    }
+}
+
+/// Evaluates contextual feedback-monitoring and Shared-mode guidance when a WASAPI loopback
+/// input is selected. Returns `None` whenever input is disabled or a normal capture device.
+pub fn evaluate_loopback_hint(
+    config: &DriverConfig,
+    devices: &[EndpointInfo],
+) -> Option<LoopbackHint> {
+    let source = parse_input_source(config.input_device_id.as_deref());
+    let loopback_target = source.loopback_target_id()?;
+
+    let out_id = resolve_output_endpoint_id(config.output_device_id.as_deref(), devices);
+    let lb_id = match loopback_target {
+        None => resolve_output_endpoint_id(None, devices),
+        Some(id) => Some(id),
+    };
+
+    let same_device = match (out_id, lb_id) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => {
+            config.output_device_id.is_none() && source == InputSource::LoopbackDefault
+        }
+        _ => false,
+    };
+
+    if same_device {
+        let is_excl = config.mode == AudioMode::Exclusive;
+        let message = if is_excl {
+            "Loopback and Output use the same playback device. Leave DAW track input monitoring OFF to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so Exclusive Mode will automatically run in Shared Mode."
+        } else {
+            "Loopback and Output use the same playback device. Leave DAW track input monitoring OFF to prevent an audio feedback loop."
+        };
+        Some(LoopbackHint {
+            severity: AdviceSeverity::Warning,
+            title: "Desktop Audio Loopback (Same Device)".to_string(),
+            message: message.to_string(),
+            same_device: true,
+            suggest_shared: is_excl,
+        })
+    } else if config.mode == AudioMode::Exclusive {
+        Some(LoopbackHint {
+            severity: AdviceSeverity::Info,
+            title: "Hybrid Mode (Exclusive Out + Shared Loopback)".to_string(),
+            message: "Output runs in Exclusive Mode while desktop loopback captures in Shared Mode (resampling automatically if sample rates differ). Keep DAW track monitoring muted if both outputs feed the same speakers.".to_string(),
+            same_device: false,
+            suggest_shared: false,
+        })
+    } else {
+        Some(LoopbackHint {
+            severity: AdviceSeverity::Info,
+            title: "Desktop Audio Loopback (Shared Mode)".to_string(),
+            message: "Captures Windows Shared-mode playback from the selected output device with zero virtual cables. Keep DAW track monitoring muted if you are already listening to that device directly.".to_string(),
+            same_device: false,
+            suggest_shared: false,
+        })
+    }
 }
 
 /// Evaluates current configuration, live driver status, and selected output endpoint capabilities.
@@ -54,6 +133,13 @@ pub fn evaluate_latency_advice(
                 message: "Windows blocked Exclusive Mode for this device. Open Sound Control Panel -> device Properties -> Advanced and enable \"Allow applications to take exclusive control of this device\".".to_string(),
                 suggest_exclusive: false,
                 open_classic_sound_cpl: true,
+            },
+            ExclusiveFallbackReason::LoopbackRequiresShared => LatencyAdvice {
+                severity: AdviceSeverity::Warning,
+                title: "Running in Shared Mode (same-device Loopback active)".to_string(),
+                message: "Windows requires Shared Mode when loopback captures the same playback device as your output. Leave DAW track input monitoring OFF to avoid feedback, or choose a different playback device for Loopback to use Exclusive output.".to_string(),
+                suggest_exclusive: false,
+                open_classic_sound_cpl: false,
             },
         });
     }
@@ -228,6 +314,12 @@ mod tests {
             exclusive_released_for_idle: false,
             fallback_reason: Some(ExclusiveFallbackReason::ExclusiveNotAllowed),
             active_profile: None,
+            output_engine_latency_ms: 2.0,
+            output_buffer_latency_ms: 10.0,
+            input_engine_latency_ms: 0.0,
+            input_buffer_latency_ms: 0.0,
+            drift_ring_latency_ms: 0.0,
+            drift_compensation_active: false,
         };
         let advice =
             evaluate_latency_advice(&cfg, Some(&status), None).expect("expected fallback advice");
@@ -247,5 +339,51 @@ mod tests {
         let advice = evaluate_latency_advice(&cfg, None, Some(&ep)).expect("expected floor advice");
         assert!(advice.title.contains("480 frames"));
         assert!(advice.suggest_exclusive);
+    }
+
+    #[test]
+    fn loopback_hint_hidden_for_disabled_and_mic_and_warns_on_same_device() {
+        let ep_default = mock_endpoint(Some(128), Some(480));
+        let mut ep_other = mock_endpoint(Some(128), Some(480));
+        ep_other.id = "dev-2".to_string();
+        ep_other.name = "HDMI Monitor".to_string();
+        ep_other.is_default = false;
+        let devices = vec![ep_default, ep_other];
+
+        // Disabled input -> no hint
+        let cfg_off = DriverConfig::default();
+        assert!(evaluate_loopback_hint(&cfg_off, &devices).is_none());
+
+        // Normal mic capture -> no hint
+        let cfg_mic = DriverConfig {
+            input_device_id: Some("mic-1".to_string()),
+            ..Default::default()
+        };
+        assert!(evaluate_loopback_hint(&cfg_mic, &devices).is_none());
+
+        // Same device (default output + loopback:default) in Exclusive -> Warning + suggest_shared
+        let cfg_same = DriverConfig {
+            mode: AudioMode::Exclusive,
+            output_device_id: None,
+            input_device_id: Some("loopback:default".to_string()),
+            ..Default::default()
+        };
+        let hint_same = evaluate_loopback_hint(&cfg_same, &devices).expect("same device hint");
+        assert_eq!(hint_same.severity, AdviceSeverity::Warning);
+        assert!(hint_same.same_device);
+        assert!(hint_same.suggest_shared);
+
+        // Different playback device in Exclusive -> Hybrid Info
+        let cfg_hybrid = DriverConfig {
+            mode: AudioMode::Exclusive,
+            output_device_id: Some("dev-1".to_string()),
+            input_device_id: Some("loopback:dev-2".to_string()),
+            ..Default::default()
+        };
+        let hint_hybrid = evaluate_loopback_hint(&cfg_hybrid, &devices).expect("hybrid hint");
+        assert_eq!(hint_hybrid.severity, AdviceSeverity::Info);
+        assert!(!hint_hybrid.same_device);
+        assert!(!hint_hybrid.suggest_shared);
+        assert!(hint_hybrid.title.contains("Hybrid"));
     }
 }

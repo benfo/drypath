@@ -18,6 +18,15 @@ pub const DRIVER_CLSID_PARTS: (u32, u16, u16, [u8; 8]) = (
 /// Windows Named Pipe path used for IPC between `ferric_audio.dll` and `ferric-panel.exe`.
 pub const PIPE_NAME: &str = r"\\.\pipe\ferric-audio-driver";
 
+/// Named Win32 event signaled by `ferric_audio.dll` on `init()`/`start()` so `ferric-panel.exe`
+/// immediately stops any active direct-WASAPI Test Tone and releases Exclusive mode before the
+/// ASIO host opens the output device.
+pub const TEST_TONE_STOP_EVENT_NAME: &str = r"Local\ferric-audio-stop-test-tone";
+
+/// Named Win32 event signaled by `ferric-panel.exe` right after the Test Tone's WASAPI client
+/// has been stopped and dropped.
+pub const TEST_TONE_RELEASED_EVENT_NAME: &str = r"Local\ferric-audio-test-tone-released";
+
 /// Subdirectory under `%APPDATA%` (or `%USERPROFILE%\.config`) storing `config.toml`.
 pub const CONFIG_DIR_NAME: &str = "ferric-audio";
 

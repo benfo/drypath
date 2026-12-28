@@ -43,16 +43,15 @@ cargo build --release --workspace
   - **Progressive-Disclosure Panel UX (`crates/panel/src/main.rs`, `theme.rs`):** Main view shows only Mode, Output, Input, and Buffer Size; hides `In` latency, `Round-Trip`, `In` meter, and `Drift Compensation` when Input is disabled; gates `Exclusive Fallback` / `Exclusive Auto-Release` to Exclusive mode; and tucks sample rate/format, exclusive tuning, profile creation, and Windows Sound links into a collapsed `Advanced` section.
   - **Smart Exclusive Fallback & Latency Advisor (`crates/driver/src/wasapi.rs`, `engine.rs`, `crates/panel/src/advisor.rs`):** Added opt-in `exclusive_fallback_to_shared` graceful fallback on `AUDCLNT_E_DEVICE_IN_USE` / `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED` with live fallback status reporting, plus plain-English inline guidance and quick links to Windows Sound Settings (`ms-settings:sound` / `mmsys.cpl`) shown only when Shared periods are capped/suboptimal or fallback triggered.
   - **Per-Host Auto Profiles (`crates/common/src/config.rs`, `crates/driver/src/driver.rs`, `crates/panel/src/main.rs`):** Added case-insensitive `[host_profiles."<App>.exe"]` overrides in `config.toml` automatically resolved by `active_host`, with progressive-disclosure profile switching and management in `ferric-panel.exe`.
+- [x] **P2 — DAW & Creator Features (Progressive / Opt-In)**
+  - **WASAPI Loopback Input (`crates/common/src/config.rs`, `crates/driver/src/wasapi.rs`, `engine.rs`, `hotplug.rs`, `crates/panel/src/main.rs`, `advisor.rs`):** Encoded loopback selection in `input_device_id` (`loopback:default` / `loopback:<id>`), added Shared-mode `AUDCLNT_STREAMFLAGS_LOOPBACK` capture with silent render keepalive and `AUTOCONVERTPCM` hybrid rate matching, auto-Shared downgrade on same-device Exclusive conflict (`LoopbackRequiresShared`), hot-plug default-render tracking, grouped *Desktop Audio (Loopback)* Input dropdown entries, and contextual feedback/Shared-mode hints.
+  - **Pro Telemetry & Built-In Test Tone (`crates/common/src/ipc.rs`, `crates/driver/src/engine.rs`, `driver.rs`, `ipc_server.rs`, `crates/panel/src/meters.rs`, `test_tone.rs`, `main.rs`):** Exposed live clock drift (ppm), capture ring fill/target gauge, stacked latency breakdown bar (`Engine` + `Buffer` + `Drift Ring`), driver-side `IpcRequest::ResetXruns` (in `Advanced` + inline when `xruns > 0`), and a direct WASAPI click-free 440 Hz (-18 dBFS) `Both / L / R` in-panel Test Tone that auto-disables while an ASIO host is streaming.
 
 ---
 
 ## Next Up (Prioritized Roadmap)
 
 Design principle: cater cleanly to **both** low-latency playback / MIDI-in hosts (e.g., Melodics, standalone synths) and full DAW recording / loopback workflows via **progressive disclosure**—zero extra clutter when features aren't in use.
-
-### P2 — DAW & Creator Features (Progressive / Opt-In)
-- [ ] **WASAPI Loopback Input (`AUDCLNT_STREAMFLAGS_LOOPBACK`):** Group playback endpoints inside the existing `Input Device` dropdown under *Desktop Audio (Loopback)* so DAWs can record desktop/browser audio with zero virtual cables. Reveal feedback-monitoring and Shared-mode hints only when a loopback input is selected.
-- [ ] **Pro Telemetry & Built-In Test Tools (in `Advanced`):** Surface live clock drift (ppm), capture ring fill gauge, latency breakdown bar (engine + buffer + drift ring), resettable xrun counter, and an in-panel test tone to verify routing before launching a host.
 
 ### P3 — Convenience, Distribution & Optional Extras
 - [ ] **System Tray Companion:** Lightweight system tray icon (`tray-icon`) showing Shared/Exclusive/Standby state with 1-click mode toggle and force-release.
