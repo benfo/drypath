@@ -1347,9 +1347,11 @@ mod tests {
             config_save_path: temp_cfg.clone(),
         };
 
-        let mut desired = DriverConfig::default();
-        desired.buffer_frames = 256;
-        desired.auto_release_idle_ms = 5_000;
+        let desired = DriverConfig {
+            buffer_frames: 256,
+            auto_release_idle_ms: 5_000,
+            ..Default::default()
+        };
 
         handler
             .apply_config(desired.clone())

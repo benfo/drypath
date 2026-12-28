@@ -433,17 +433,14 @@ fn handle_client(
 
     let mut subscribed_telemetry = false;
 
-    loop {
-        let Some(header) = read_header_with_telemetry(
-            pipe.raw(),
-            &stop_event,
-            &read_event,
-            &write_event,
-            subscribed_telemetry,
-            &handler,
-        ) else {
-            break;
-        };
+    while let Some(header) = read_header_with_telemetry(
+        pipe.raw(),
+        &stop_event,
+        &read_event,
+        &write_event,
+        subscribed_telemetry,
+        &handler,
+    ) {
 
         let payload_len = u32::from_le_bytes(header) as usize;
         if payload_len > MAX_IPC_FRAME_BYTES {
