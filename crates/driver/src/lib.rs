@@ -6,6 +6,7 @@ pub mod com;
 pub mod convert;
 pub mod driver;
 pub mod engine;
+pub mod ipc_server;
 pub mod registry;
 pub mod wasapi;
 

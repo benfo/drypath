@@ -50,6 +50,7 @@ pub struct SharedTelemetry {
     pub xruns: AtomicU64,
     pub peak_in_bits: AtomicU32,
     pub peak_out_bits: AtomicU32,
+    pub ring_fill_ratio_bits: AtomicU32,
     pub actual_period_frames: AtomicU32,
     pub input_latency_frames: AtomicU32,
     pub output_latency_frames: AtomicU32,
@@ -66,12 +67,21 @@ impl SharedTelemetry {
         self.peak_in_bits.store(peak.to_bits(), Ordering::Relaxed);
     }
 
+    pub fn set_ring_fill_ratio(&self, ratio: f32) {
+        self.ring_fill_ratio_bits
+            .store(ratio.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
     pub fn peak_out(&self) -> f32 {
         f32::from_bits(self.peak_out_bits.load(Ordering::Relaxed))
     }
 
     pub fn peak_in(&self) -> f32 {
         f32::from_bits(self.peak_in_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn ring_fill_ratio(&self) -> f32 {
+        f32::from_bits(self.ring_fill_ratio_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -340,6 +350,9 @@ impl AudioEngine {
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
+        self.telemetry.set_peak_out(0.0);
+        self.telemetry.set_peak_in(0.0);
+        self.telemetry.set_ring_fill_ratio(0.0);
         self.telemetry
             .exclusive_released_for_idle
             .store(false, Ordering::Release);
@@ -650,6 +663,10 @@ fn render_thread_main(
         // 1. Populate input ASIO buffers from capture ring buffer (lock-free, no-alloc).
         if in_channels > 0 {
             if let Some(consumer) = capture_consumer.as_mut() {
+                let cap = consumer.buffer().capacity().max(1) as f32;
+                let fill = (consumer.slots() as f32) / cap;
+                params.telemetry.set_ring_fill_ratio(fill);
+
                 let needed = asio_frames * in_channels;
                 if let Ok(chunk) = consumer.read_chunk(needed) {
                     let (s1, s2) = chunk.as_slices();
