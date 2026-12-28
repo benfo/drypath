@@ -118,12 +118,18 @@ rasio/
 3. **Milestone 3 — IPC & Control Panel UI (Complete):**
    - [x] Implement the overlapped Named Pipe server in `driver` and client + endpoint enumeration in `common`.
    - [x] Build the standalone `ferric-panel.exe` GUI (`eframe`/`egui 0.38`) with background IPC worker, live telemetry & dBFS peak meters, neutral Light/Dark OS-following theme, and `IASIO::controlPanel()` launcher/focus integration.
-4. **Milestone 4 — Hardening & Polish (In Progress):**
+4. **Milestone 4 — Hardening & Packaging (In Progress):**
    - [x] Lock-free `rtrb` ring buffers for split I/O and xrun telemetry reporting.
    - [x] Adaptive drift compensation / resampling for mismatched I/O device clocks (`drift_compensation`).
    - [x] `IMMNotificationClient` hot-plug & default-device-change recovery (`kAsioResetRequest`).
    - [x] End-to-end host validation in Melodics (64-bit Windows).
-   - [ ] Optional polish: system tray icon, `--tui` mode, and Windows installer script (WiX / Inno Setup).
+   - [ ] Windows installer script (Inno Setup / WiX) bundling `ferric_audio.dll`, `ferric-panel.exe`, and `regsvr32` registration.
+5. **Milestone 5 — Differentiators & Pro UX (Planned):**
+   - [ ] WASAPI Loopback input (`AUDCLNT_STREAMFLAGS_LOOPBACK`) for recording desktop audio directly into a DAW over ASIO.
+   - [ ] Per-host automatic configuration profiles (keyed by host executable name).
+   - [ ] Opt-in Exclusive → Shared graceful fallback + in-panel Latency Advisor diagnostics.
+   - [ ] Pro telemetry & test tools (live clock-drift ppm, ring fill gauge, latency breakdown, resettable xruns, built-in test tone).
+   - [ ] System tray companion (`tray-icon`) and optional `--tui` mode (`ratatui`).
 
 ---
 

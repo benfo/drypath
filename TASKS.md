@@ -37,14 +37,22 @@ cargo build --release --workspace
   - Critically damped PI fill-level controller + 4-point Cubic Hermite (Catmull-Rom) zero-alloc resampler wired to `config.drift_compensation`, with honest latency reporting and unit-tested ±1000 ppm drift convergence.
 - [x] **Device Hot-Plugging (`crates/driver/src/hotplug.rs`)**
   - `IMMNotificationClient` COM watcher + debounced background `kAsioResetRequest` dispatcher + `AUDCLNT_E_DEVICE_INVALIDATED` / `AUDCLNT_E_SERVICE_NOT_RUNNING` recovery in render and capture threads.
+- [x] **Codebase Maintainability & Quality Pass**
+  - Consolidated Windows COM/MMDevice RAII helpers into `crates/common/src/win_com.rs`, replaced anonymous tuples with `InitializedClient`, decomposed `RenderContext` in `engine.rs` and panel UI sections in `panel/src/main.rs`, and achieved zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ---
 
 ## Next Up
 
-### Milestone 4 — Hardening & Polish
-- [ ] **Packaging & Installer:** Add Windows installer script (WiX or Inno Setup) bundling `ferric_audio.dll` + `ferric-panel.exe` + `regsvr32` registration.
-- [ ] **Optional UX extras:**
-  - System tray icon (`tray-icon`) for quick Shared/Exclusive switching.
+### Milestone 4 — Packaging & Distribution
+- [ ] **Windows Installer:** Add Inno Setup or WiX script bundling `ferric_audio.dll`, `ferric-panel.exe`, and `regsvr32` COM/ASIO registration (plus clean uninstall).
+
+### Milestone 5 — Standout Features (Beyond ASIO4ALL / FlexASIO)
+- [ ] **WASAPI Loopback Input (`AUDCLNT_STREAMFLAGS_LOOPBACK`):** Expose playback endpoints as selectable loopback ASIO inputs so DAWs can record desktop/browser audio natively with zero virtual audio cables.
+- [ ] **Per-Host Auto Profiles:** Support optional per-executable config overrides in `config.toml` (keyed by `active_host`, e.g., `Melodics.exe` vs DAWs) so Ferric switches modes/buffers automatically per app.
+- [ ] **Smart Exclusive Fallback & Latency Advisor:** Add opt-in Exclusive → Shared graceful fallback on `AUDCLNT_E_DEVICE_IN_USE` / `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`, plus plain-English panel diagnostics and a quick link to Windows Sound Settings when Shared periods are capped.
+- [ ] **Pro Telemetry & Built-In Test Tools:** Surface live clock drift (ppm), capture ring fill gauge, latency breakdown bar (engine + buffer + drift ring), resettable xrun counter, and an in-panel test tone to verify routing before launching a DAW.
+- [ ] **System Tray Companion & Optional TUI:**
+  - Lightweight system tray icon (`tray-icon`) showing Shared/Exclusive/Standby state with 1-click mode toggle and force-release.
   - Optional `--tui` mode (`ratatui`) sharing `crates/common`.
   - Re-evaluate `egui_styled` if/when it adds `egui 0.38` support (currently pinned to `egui 0.37`).
