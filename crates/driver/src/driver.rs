@@ -1,4 +1,4 @@
-//! `IASIO` COM object implementation for Ferric Audio backed by the direct WASAPI audio engine.
+//! `IASIO` COM object implementation for DryPath Audio backed by the direct WASAPI audio engine.
 
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -6,8 +6,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ferric_common::config::{config_path, load_config, save_config_to};
-use ferric_common::{
+use drypath_common::config::{config_path, load_config, save_config_to};
+use drypath_common::{
     AudioMode, DRIVER_NAME, DRIVER_VERSION, DriverConfig, DriverStatus, EndpointInfo,
     PANEL_EXE_NAME, PANEL_WINDOW_TITLE, TEST_TONE_RELEASED_EVENT_NAME, TEST_TONE_STOP_EVENT_NAME,
     TelemetrySample, format_loopback_input_id, parse_input_source,
@@ -29,7 +29,7 @@ use crate::asio_abi::{
     to_asio_sample_type, write_c_string,
 };
 use crate::com::{
-    CLSID_FERRIC_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count, module_handle,
+    CLSID_DRYPATH_AUDIO, IID_IUNKNOWN, decrement_object_count, increment_object_count, module_handle,
 };
 use crate::drift::{recommended_ring_frames, recommended_target_frames};
 use crate::engine::{AudioEngine, ChannelBinding, EngineStartParams, SharedTelemetry};
@@ -241,7 +241,7 @@ fn panel_exe_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-/// Focuses an existing `ferric-panel.exe` window if already open, or spawns it out-of-process.
+/// Focuses an existing `DryPathPanel.exe` window if already open, or spawns it out-of-process.
 fn launch_or_focus_control_panel() -> Result<(), String> {
     if focus_existing_control_panel() {
         return Ok(());
@@ -261,7 +261,7 @@ fn launch_or_focus_control_panel() -> Result<(), String> {
 
     Err(format!(
         "Could not launch {PANEL_EXE_NAME} ({})",
-        last_err.unwrap_or_else(|| "executable not found next to ferric_audio.dll or in PATH".to_string())
+        last_err.unwrap_or_else(|| "executable not found next to DryPath.dll or in PATH".to_string())
     ))
 }
 
@@ -523,7 +523,7 @@ fn refresh_profiles_unlocked(
 }
 
 #[repr(C)]
-pub struct FerricAsioDriver {
+pub struct DryPathAsioDriver {
     pub lp_vtbl: *const IAsioVtbl,
     ref_count: AtomicU32,
     telemetry: Arc<SharedTelemetry>,
@@ -532,7 +532,7 @@ pub struct FerricAsioDriver {
     hotplug: Arc<Mutex<Option<HotplugWatcher>>>,
 }
 
-impl Drop for FerricAsioDriver {
+impl Drop for DryPathAsioDriver {
     fn drop(&mut self) {
         // Stop IPC server first so no background client thread can touch driver state after drop.
         if let Ok(mut guard) = self.ipc_server.lock()
@@ -585,7 +585,7 @@ static IASIO_VTBL: IAsioVtbl = IAsioVtbl {
     output_ready: asio_output_ready,
 };
 
-impl FerricAsioDriver {
+impl DryPathAsioDriver {
     pub fn new_raw() -> *mut Self {
         increment_object_count();
         Box::into_raw(Box::new(Self {
@@ -695,7 +695,7 @@ unsafe extern "system" fn asio_query_interface(
         }
         let iid = unsafe { *riid };
         // Steinberg ASIO hosts pass the driver's own CLSID as `riid` in `CoCreateInstance`.
-        if iid == IID_IUNKNOWN || iid == CLSID_FERRIC_AUDIO {
+        if iid == IID_IUNKNOWN || iid == CLSID_DRYPATH_AUDIO {
             unsafe {
                 asio_add_ref(this);
                 *ppv_object = this;
@@ -709,7 +709,7 @@ unsafe extern "system" fn asio_query_interface(
 
 unsafe extern "system" fn asio_add_ref(this: *mut c_void) -> u32 {
     ffi_guard(0, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return 0;
         };
         driver.ref_count.fetch_add(1, Ordering::Relaxed) + 1
@@ -718,7 +718,7 @@ unsafe extern "system" fn asio_add_ref(this: *mut c_void) -> u32 {
 
 unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
     ffi_guard(0, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return 0;
         };
         let prev = driver.ref_count.fetch_sub(1, Ordering::Release);
@@ -726,7 +726,7 @@ unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
         if remaining == 0 {
             std::sync::atomic::fence(Ordering::Acquire);
             unsafe {
-                drop(Box::from_raw(this as *mut FerricAsioDriver));
+                drop(Box::from_raw(this as *mut DryPathAsioDriver));
             }
             decrement_object_count();
         }
@@ -734,7 +734,7 @@ unsafe extern "system" fn asio_release(this: *mut c_void) -> u32 {
     })
 }
 
-/// If `ferric-panel.exe` is currently playing a direct-WASAPI Test Tone, signals it to stop
+/// If `DryPathPanel.exe` is currently playing a direct-WASAPI Test Tone, signals it to stop
 /// immediately and waits briefly for its WASAPI handles to drop so the ASIO host can acquire
 /// Exclusive mode cleanly without hitting `AUDCLNT_E_DEVICE_IN_USE`.
 ///
@@ -768,7 +768,7 @@ fn preempt_panel_test_tone() -> bool {
 
 unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) -> AsioBool {
     ffi_guard(ASIO_FALSE, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASIO_FALSE;
         };
         driver.stop_engine_unlocked();
@@ -929,7 +929,7 @@ unsafe extern "system" fn asio_get_error_message(this: *mut c_void, string: *mut
             return;
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(string, 124) };
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             write_c_string(dst, "Null driver pointer");
             return;
         };
@@ -943,7 +943,7 @@ unsafe extern "system" fn asio_get_error_message(this: *mut c_void, string: *mut
 
 unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
     ffi_guard(ASE_INVALID_MODE, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         driver.stop_engine_unlocked();
@@ -1045,7 +1045,7 @@ unsafe extern "system" fn asio_start(this: *mut c_void) -> AsioError {
 
 unsafe extern "system" fn asio_stop(this: *mut c_void) -> AsioError {
     ffi_guard(ASE_INVALID_MODE, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         driver.stop_engine_unlocked();
@@ -1062,7 +1062,7 @@ unsafe extern "system" fn asio_get_channels(
         if num_input_channels.is_null() || num_output_channels.is_null() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let Ok(state) = driver.state.lock() else {
@@ -1088,7 +1088,7 @@ unsafe extern "system" fn asio_get_latencies(
         if input_latency.is_null() || output_latency.is_null() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let in_lat = driver
@@ -1122,7 +1122,7 @@ unsafe extern "system" fn asio_get_buffer_size(
         {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let Ok(state) = driver.state.lock() else {
@@ -1150,7 +1150,7 @@ unsafe extern "system" fn asio_can_sample_rate(
         if sample_rate <= 0.0 || !sample_rate.is_finite() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let (config, device_id, current_rate) = {
@@ -1185,7 +1185,7 @@ unsafe extern "system" fn asio_get_sample_rate(
         if sample_rate.is_null() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let Ok(state) = driver.state.lock() else {
@@ -1209,7 +1209,7 @@ unsafe extern "system" fn asio_set_sample_rate(
         if unsafe { asio_can_sample_rate(this, sample_rate) } != ASE_OK {
             return ASE_NOT_PRESENT;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let Ok(mut state) = driver.state.lock() else {
@@ -1236,7 +1236,7 @@ unsafe extern "system" fn asio_get_clock_sources(
             }
             return ASE_OK;
         }
-        let label = unsafe { FerricAsioDriver::from_ptr(this) }
+        let label = unsafe { DryPathAsioDriver::from_ptr(this) }
             .and_then(|d| d.state.lock().ok())
             .map(|s| match s.config.mode {
                 AudioMode::Shared => "WASAPI Shared Clock",
@@ -1279,7 +1279,7 @@ unsafe extern "system" fn asio_get_sample_position(
         if s_pos.is_null() || t_stamp.is_null() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         // Lock-free atomic read — safe to invoke directly from the host's real-time audio callback.
@@ -1301,7 +1301,7 @@ unsafe extern "system" fn asio_get_channel_info(
         if info.is_null() {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         let Ok(state) = driver.state.lock() else {
@@ -1341,10 +1341,10 @@ unsafe extern "system" fn asio_get_channel_info(
             if is_loopback_input {
                 format!("Loopback {}{}", ch.channel + 1, suffix)
             } else {
-                format!("Ferric In {}{}", ch.channel + 1, suffix)
+                format!("DryPath In {}{}", ch.channel + 1, suffix)
             }
         } else {
-            format!("Ferric Out {}{}", ch.channel + 1, suffix)
+            format!("DryPath Out {}{}", ch.channel + 1, suffix)
         };
         write_c_string(&mut ch.name, &label);
         unsafe {
@@ -1365,7 +1365,7 @@ unsafe extern "system" fn asio_create_buffers(
         if buffer_infos.is_null() || callbacks.is_null() || num_channels < 0 || buffer_size <= 0 {
             return ASE_INVALID_PARAMETER;
         }
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         // Stop any running audio threads before modifying buffer allocations.
@@ -1438,7 +1438,7 @@ unsafe extern "system" fn asio_create_buffers(
 
 unsafe extern "system" fn asio_dispose_buffers(this: *mut c_void) -> AsioError {
     ffi_guard(ASE_INVALID_MODE, || {
-        let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) }) else {
+        let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) }) else {
             return ASE_INVALID_PARAMETER;
         };
         // Join audio threads before freeing buffers!
@@ -1460,7 +1460,7 @@ unsafe extern "system" fn asio_control_panel(this: *mut c_void) -> AsioError {
         match launch_or_focus_control_panel() {
             Ok(()) => ASE_OK,
             Err(err) => {
-                if let Some(driver) = (unsafe { FerricAsioDriver::from_ptr(this) })
+                if let Some(driver) = (unsafe { DryPathAsioDriver::from_ptr(this) })
                     && let Ok(mut state) = driver.state.lock()
                 {
                     state.set_error(err);
@@ -1509,7 +1509,7 @@ mod tests {
         // 1. Obtain IClassFactory via DllGetClassObject
         let mut factory_raw: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
-            dll_get_class_object(&CLSID_FERRIC_AUDIO, &IID_ICLASS_FACTORY, &mut factory_raw)
+            dll_get_class_object(&CLSID_DRYPATH_AUDIO, &IID_ICLASS_FACTORY, &mut factory_raw)
         };
         assert_eq!(hr, S_OK);
         assert!(!factory_raw.is_null());
@@ -1521,7 +1521,7 @@ mod tests {
             (factory_vtbl.create_instance)(
                 factory_raw,
                 std::ptr::null_mut(),
-                &CLSID_FERRIC_AUDIO,
+                &CLSID_DRYPATH_AUDIO,
                 &mut driver_raw,
             )
         };
@@ -1629,7 +1629,7 @@ mod tests {
                 assert_eq!(unsafe { (vtbl.stop)(driver_raw) }, ASE_OK);
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let cb_count = CALLBACK_COUNT.load(Ordering::Relaxed);
-                let drv = unsafe { &*(driver_raw as *const FerricAsioDriver) };
+                let drv = unsafe { &*(driver_raw as *const DryPathAsioDriver) };
                 let xruns = drv.telemetry.xruns.load(Ordering::Relaxed);
                 eprintln!(
                     "Live stream stats: elapsed={elapsed_ms:.1}ms rate={rate} min={min_s} max={max_s} pref={pref_s} gran={gran} in_lat={in_lat} out_lat={out_lat} ({:.2} ms) callbacks={cb_count} samples={} xruns={xruns}",
@@ -1660,7 +1660,7 @@ mod tests {
             assert_eq!(unsafe { (vtbl.dispose_buffers)(driver_raw) }, ASE_OK);
 
             // Verify live Named Pipe IPC server responds to status & config queries.
-            if let Ok(mut ipc) = ferric_common::IpcClient::connect(500) {
+            if let Ok(mut ipc) = drypath_common::IpcClient::connect(500) {
                 let status = ipc.get_status().expect("IPC get_status");
                 assert!(status.active_host.is_some());
                 assert!(status.sample_rate >= 44_100);
@@ -1695,7 +1695,7 @@ mod tests {
     fn ipc_apply_config_persists_and_requests_host_reset() {
         RESET_REQUEST_COUNT.store(0, Ordering::Relaxed);
         let temp_cfg = std::env::temp_dir().join(format!(
-            "ferric-driver-test-{}.toml",
+            "drypath-driver-test-{}.toml",
             std::process::id()
         ));
 
@@ -1728,7 +1728,7 @@ mod tests {
         assert_eq!(RESET_REQUEST_COUNT.load(Ordering::Relaxed), 1);
         assert_eq!(handler.get_config(), desired);
 
-        let loaded = ferric_common::config::load_config_from(&temp_cfg).expect("reload saved TOML");
+        let loaded = drypath_common::config::load_config_from(&temp_cfg).expect("reload saved TOML");
         assert_eq!(loaded, desired);
 
         let _ = std::fs::remove_file(&temp_cfg);
@@ -1737,7 +1737,7 @@ mod tests {
     #[test]
     fn ipc_apply_config_resolves_per_host_profile() {
         let temp_cfg = std::env::temp_dir().join(format!(
-            "ferric-driver-profile-test-{}.toml",
+            "drypath-driver-profile-test-{}.toml",
             std::process::id()
         ));
 
@@ -1758,7 +1758,7 @@ mod tests {
         };
         stored.host_profiles.insert(
             "melodics.exe".to_string(),
-            ferric_common::HostProfileOverride {
+            drypath_common::HostProfileOverride {
                 mode: Some(AudioMode::Exclusive),
                 buffer_frames: Some(64),
                 input_device_id: Some("none".to_string()),
@@ -1797,7 +1797,7 @@ mod tests {
         let mut with_other_host = stored.clone();
         with_other_host.host_profiles.insert(
             "REAPER.exe".to_string(),
-            ferric_common::HostProfileOverride {
+            drypath_common::HostProfileOverride {
                 buffer_frames: Some(512),
                 ..Default::default()
             },
@@ -1811,7 +1811,7 @@ mod tests {
             "editing an unrelated host profile should not disrupt the active host"
         );
         assert_eq!(
-            ferric_common::config::load_config_from(&temp_cfg).expect("reload"),
+            drypath_common::config::load_config_from(&temp_cfg).expect("reload"),
             with_other_host
         );
 

@@ -1,12 +1,12 @@
 //! Direct Windows WASAPI integration (`IMMDeviceEnumerator`, `IAudioClient3`, `IAudioClient`,
 //! `IAudioRenderClient`, `IAudioCaptureClient`) with no intermediary audio libraries.
 
-use ferric_common::win_com::{
+use drypath_common::win_com::{
     CoTaskMemBox, create_device_enumerator, get_device_friendly_name, get_device_id,
     try_enable_raw_stream_properties,
 };
-pub use ferric_common::win_com::ComGuard;
-use ferric_common::{
+pub use drypath_common::win_com::ComGuard;
+use drypath_common::{
     AudioMode, DriverConfig, EndpointInfo, ExclusiveFallbackReason, InputSource, SampleType,
     parse_input_source,
 };
@@ -708,7 +708,7 @@ pub fn can_support_sample_rate(config: &DriverConfig, device_id: &str, sample_ra
 
 /// Enumerates all active Windows playback and capture endpoints.
 pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
-    ferric_common::enumerate_endpoints()
+    drypath_common::enumerate_endpoints()
 }
 
 struct InitializedClient {
@@ -1236,14 +1236,14 @@ mod tests {
         let list = enumerate_endpoints().expect("enumerate");
         if !list
             .iter()
-            .any(|e| e.direction == ferric_common::EndpointDirection::Output)
+            .any(|e| e.direction == drypath_common::EndpointDirection::Output)
         {
             // Headless CI machine with no active audio render endpoints: skip gracefully.
             return;
         }
 
         let stream = match open_capture_stream(
-            Some(ferric_common::LOOPBACK_DEFAULT_ID),
+            Some(drypath_common::LOOPBACK_DEFAULT_ID),
             AudioMode::Shared,
             48_000,
             128,

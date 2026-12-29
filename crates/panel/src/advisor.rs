@@ -1,4 +1,4 @@
-//! Inline Latency Advisor and Windows Sound Settings launcher for `ferric-panel`.
+//! Inline Latency Advisor and Windows Sound Settings launcher for `DryPathPanel`.
 //!
 //! Only produces guidance when Shared Mode periods are capped/suboptimal or when
 //! Exclusive Mode fell back to Shared Mode — staying silent when latency is healthy.
@@ -6,7 +6,7 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-use ferric_common::{
+use drypath_common::{
     AudioMode, DriverConfig, DriverStatus, EndpointDirection, EndpointInfo,
     ExclusiveFallbackReason, InputSource, parse_input_source,
 };
@@ -78,7 +78,7 @@ pub fn evaluate_loopback_hint(
     if same_device {
         let is_excl = config.mode == AudioMode::Exclusive;
         let message = if is_excl {
-            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so Ferric Audio will run in Shared Mode automatically."
+            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so DryPath Audio will run in Shared Mode automatically."
         } else {
             "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop."
         };
@@ -260,7 +260,7 @@ pub fn open_config_folder(config_file: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use ferric_common::EndpointDirection;
+    use drypath_common::EndpointDirection;
 
     use super::*;
 

@@ -1,7 +1,7 @@
-//! Background IPC worker for `ferric-panel.exe`.
+//! Background IPC worker for `DryPathPanel.exe`.
 //!
 //! Keeps all Named Pipe I/O and WASAPI endpoint enumeration off the `egui` render thread,
-//! automatically reconnects when an ASIO host loads `ferric_audio.dll`, and streams live
+//! automatically reconnects when an ASIO host loads `DryPath.dll`, and streams live
 //! 30 Hz peak telemetry while connected.
 
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ferric_common::config::{load_config, save_config};
-use ferric_common::{
+use drypath_common::config::{load_config, save_config};
+use drypath_common::{
     DriverConfig, DriverStatus, EndpointInfo, IpcClient, IpcResponse, TelemetrySample,
     enumerate_endpoints,
 };
@@ -56,7 +56,7 @@ impl PanelBackend {
         let worker_stop = Arc::clone(&stop_flag);
 
         let worker = thread::Builder::new()
-            .name("ferric-panel-ipc".to_string())
+            .name("drypath-panel-ipc".to_string())
             .spawn(move || worker_main(cmd_rx, event_tx, worker_stop, ctx))
             .ok();
 
@@ -114,7 +114,7 @@ fn spawn_telemetry_thread(
     ctx: egui::Context,
 ) -> Option<JoinHandle<()>> {
     thread::Builder::new()
-        .name("ferric-panel-telemetry".to_string())
+        .name("drypath-panel-telemetry".to_string())
         .spawn(move || {
             let Ok(mut client) = IpcClient::connect(300) else {
                 return;
@@ -160,7 +160,7 @@ fn worker_main(
                 let init_ok = (|| -> Option<(DriverStatus, DriverConfig, Vec<EndpointInfo>)> {
                     let status = c.get_status().ok()?;
                     let mut config = c.get_config().ok()?;
-                    // If an older ferric_audio.dll is loaded in the host, it won't know about
+                    // If an older DryPath.dll is loaded in the host, it won't know about
                     // `host_profiles`; preserve any saved profiles from config.toml on disk.
                     if config.host_profiles.is_empty() {
                         let disk_cfg = load_config();
@@ -230,7 +230,7 @@ fn worker_main(
                             let result = if driver_preserved {
                                 Ok("Settings applied and saved.".to_string())
                             } else {
-                                // An older ferric_audio.dll in the host dropped newer fields when
+                                // An older DryPath.dll in the host dropped newer fields when
                                 // saving; rewrite config.toml from the panel so profiles aren't lost.
                                 match save_config(&cfg) {
                                     Ok(()) => Err(
@@ -266,7 +266,7 @@ fn worker_main(
                             &event_tx,
                             &ctx,
                             PanelEvent::ApplyResult(Ok(
-                                "Settings saved — changes apply the next time an audio app loads Ferric Audio."
+                                "Settings saved — changes apply the next time an audio app loads DryPath Audio."
                                     .to_string(),
                             )),
                         ),

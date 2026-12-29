@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Binary name `DryPathPanel` uses PascalCase so Cargo emits `DryPathPanel.exe` directly on Windows.
+#![allow(non_snake_case)]
 
 mod advisor;
 mod backend;
@@ -10,9 +12,9 @@ mod theme;
 use std::time::Duration;
 
 use eframe::egui;
-use ferric_common::config::{config_path, load_config};
-use ferric_common::constants::SUPPORTED_SAMPLE_RATES;
-use ferric_common::{
+use drypath_common::config::{config_path, load_config};
+use drypath_common::constants::SUPPORTED_SAMPLE_RATES;
+use drypath_common::{
     AudioMode, DriverConfig, DriverStatus, EndpointDirection, EndpointInfo,
     ExclusiveFallbackReason, HostProfileOverride, InputSource, LOOPBACK_DEFAULT_ID,
     PANEL_WINDOW_TITLE, SampleType, TelemetrySample, format_loopback_input_id, parse_input_source,
@@ -41,7 +43,7 @@ const SECTION_GAP: f32 = 14.0;
 
 const OFFLINE_STATUS_MSG: &str = "No audio app connected — saved settings apply on next launch.";
 
-const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads Ferric Audio.";
+const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads DryPath Audio.";
 const HELP_AUDIO_MODE: &str = "Shared lets other Windows apps play sound at the same time. Exclusive gives your audio app direct access for the lowest latency, muting other apps while active.";
 const HELP_INPUT_DEVICE: &str = "Choose a microphone or audio interface to record, or pick Desktop Audio (Loopback) to capture sound playing from other Windows apps.";
 const HELP_BUFFER_SIZE: &str = "Smaller buffers reduce audio delay (latency), but too small can cause clicks or crackles. Increase Buffer Size if you hear dropouts.";
@@ -98,7 +100,36 @@ enum PanelTab {
     Diagnostics,
 }
 
+fn focus_existing_instance() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows_core::PCWSTR;
+
+    let title_w: Vec<u16> = PANEL_WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
 fn main() -> eframe::Result {
+    if focus_existing_instance() {
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_WINDOW_SIZE)
@@ -111,11 +142,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         PANEL_WINDOW_TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(FerricPanelApp::new(cc.egui_ctx.clone())))),
+        Box::new(|cc| Ok(Box::new(DryPathPanelApp::new(cc.egui_ctx.clone())))),
     )
 }
 
-struct FerricPanelApp {
+struct DryPathPanelApp {
     backend: PanelBackend,
     active_tab: PanelTab,
     /// Full persisted config including `host_profiles`.
@@ -143,7 +174,7 @@ struct FerricPanelApp {
     tuning_default_open: bool,
 }
 
-impl FerricPanelApp {
+impl DryPathPanelApp {
     fn new(ctx: egui::Context) -> Self {
         theme::install(&ctx);
         let stored_config = load_config();
@@ -389,7 +420,7 @@ impl FerricPanelApp {
             .fill(p.bg_chrome)
             .inner_margin(egui::Margin::symmetric(20, 12));
 
-        egui::Panel::top("ferric_header")
+        egui::Panel::top("drypath_header")
             .frame(header_frame)
             .resizable(false)
             .show_separator_line(true)
@@ -438,7 +469,7 @@ impl FerricPanelApp {
                                 ui,
                                 "Offline",
                                 p.fg_muted,
-                                Some("Waiting for a music app or DAW to select Ferric Audio."),
+                                Some("Waiting for a music app or DAW to select DryPath Audio."),
                             );
                         }
 
@@ -460,7 +491,7 @@ impl FerricPanelApp {
             .fill(p.bg_chrome)
             .inner_margin(egui::Margin::symmetric(20, 12));
 
-        egui::Panel::bottom("ferric_footer")
+        egui::Panel::bottom("drypath_footer")
             .frame(footer_frame)
             .resizable(false)
             .show_separator_line(true)
@@ -816,7 +847,7 @@ impl FerricPanelApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "Waiting for a music app or DAW to select Ferric Audio.",
+                                    "Waiting for a music app or DAW to select DryPath Audio.",
                                 )
                                 .size(13.0)
                                 .color(p.fg_muted),
@@ -848,7 +879,7 @@ impl FerricPanelApp {
             let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
             let output_combo_w = (ctrl_w - REFRESH_BTN_W - 10.0).max(150.0);
 
-            egui::Grid::new("ferric_settings_grid")
+            egui::Grid::new("drypath_settings_grid")
                 .num_columns(2)
                 .min_col_width(LABEL_COL_W)
                 .spacing([GRID_COL_GAP, GRID_ROW_GAP])
@@ -1239,7 +1270,7 @@ impl FerricPanelApp {
 
         theme::collapsible_section(
             ui,
-            "ferric_engine_tuning",
+            "drypath_engine_tuning",
             "Advanced Settings",
             Some(&summary),
             self.tuning_default_open,
@@ -1247,7 +1278,7 @@ impl FerricPanelApp {
                 let content_w = ui.available_width();
                 let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
 
-                egui::Grid::new("ferric_tuning_grid")
+                egui::Grid::new("drypath_tuning_grid")
                     .num_columns(2)
                     .min_col_width(LABEL_COL_W)
                     .spacing([GRID_COL_GAP, GRID_ROW_GAP])
@@ -1421,7 +1452,7 @@ impl FerricPanelApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "Open a music app using Ferric Audio to inspect how your total latency is split.",
+                                "Open a music app using DryPath Audio to inspect how your total latency is split.",
                             )
                             .size(12.5)
                             .color(p.fg_muted),
@@ -1440,7 +1471,7 @@ impl FerricPanelApp {
             let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
 
             if let Some(status) = self.status.clone() {
-                egui::Grid::new("ferric_health_grid")
+                egui::Grid::new("drypath_health_grid")
                     .num_columns(2)
                     .min_col_width(LABEL_COL_W)
                     .spacing([GRID_COL_GAP, GRID_ROW_GAP])
@@ -1670,6 +1701,19 @@ impl FerricPanelApp {
                     .wrap(),
                 );
             });
+
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "DryPath Audio v{} · GPL-3.0-or-later",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(11.5)
+                    .color(p.fg_muted),
+                )
+                .wrap(),
+            );
         });
     }
 
@@ -1714,7 +1758,7 @@ impl FerricPanelApp {
     }
 }
 
-impl eframe::App for FerricPanelApp {
+impl eframe::App for DryPathPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
 
@@ -1756,7 +1800,7 @@ impl eframe::App for FerricPanelApp {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
-    use ferric_common::ExclusiveFallbackReason;
+    use drypath_common::ExclusiveFallbackReason;
 
     fn collect_layout_issues(
         shapes: &[egui::epaint::ClippedShape],
@@ -1840,7 +1884,7 @@ mod layout_tests {
         theme::install(&ctx);
 
         let (backend, _cmd_rx) = PanelBackend::dummy();
-        let mut app = FerricPanelApp {
+        let mut app = DryPathPanelApp {
             backend,
             active_tab: PanelTab::Audio,
             stored_config: DriverConfig::default(),
@@ -1915,7 +1959,7 @@ mod layout_tests {
             meter_out: MeterState::default(),
             test_tone: TestTonePlayer::new(),
             test_tone_error: None,
-            status_message: "Saved to C:\\Users\\example\\AppData\\Roaming\\ferric-audio\\config.toml (takes effect on next DAW launch).".to_string(),
+            status_message: "Saved to C:\\Users\\example\\AppData\\Roaming\\drypath-audio\\config.toml (takes effect on next DAW launch).".to_string(),
             status_is_error: false,
             dirty: true,
             tuning_default_open: true,
@@ -2024,7 +2068,7 @@ mod layout_tests {
             ..Default::default()
         };
         let (backend, cmd_rx) = PanelBackend::dummy();
-        let mut app = FerricPanelApp {
+        let mut app = DryPathPanelApp {
             backend,
             active_tab: PanelTab::Audio,
             stored_config: global.clone(),

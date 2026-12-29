@@ -1,4 +1,4 @@
-//! Shared Windows COM / MMDevice RAII helpers used by both `ferric-common` and `ferric-driver`.
+//! Shared Windows COM / MMDevice RAII helpers used by both `drypath-common` and `drypath-driver`.
 
 use std::ffi::c_void;
 

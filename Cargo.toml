@@ -10,9 +10,11 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+description = "Free, low-latency, hardware-agnostic Windows ASIO driver backed directly by WASAPI"
+repository = "https://github.com/benfo/drypath-audio"
 
 [workspace.dependencies]
-ferric-common = { path = "crates/common" }
+drypath-common = { path = "crates/common" }
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

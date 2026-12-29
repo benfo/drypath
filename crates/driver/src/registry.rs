@@ -1,6 +1,6 @@
 //! `DllRegisterServer` / `DllUnregisterServer` Windows registry management.
 
-use ferric_common::{DRIVER_CLSID_STR, DRIVER_NAME};
+use drypath_common::{DRIVER_CLSID_STR, DRIVER_NAME};
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_FILE_NOT_FOUND, S_OK, WIN32_ERROR};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{

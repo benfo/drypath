@@ -1,11 +1,11 @@
-//! Procedural warm-Ferric waveform app icon for `ferric-panel`.
+//! Procedural studio waveform app icon for `DryPathPanel`.
 //!
 //! Renders an antialiased RGBA icon matching the header brand mark without external image
 //! decoding dependencies or large embedded assets.
 
 use eframe::egui;
 
-/// Renders the Ferric Audio app icon at `size x size` pixels (straight-alpha RGBA8) using
+/// Renders the DryPath Audio app icon at `size x size` pixels (straight-alpha RGBA8) using
 /// 4x4 supersampled signed-distance fields.
 pub fn render_rgba(size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
@@ -89,7 +89,7 @@ fn sample_icon(u: f32, v: f32) -> [f32; 4] {
     let mut g = lerp(36.0 / 255.0, 20.0 / 255.0, v);
     let mut b = lerp(43.0 / 255.0, 25.0 / 255.0, v);
 
-    // Subtle warm Ferric ambient glow behind the waveform bars.
+    // Subtle warm ambient glow behind the waveform bars.
     let dx = (u - 0.5) * 1.15;
     let dy = (v - 0.48) * 1.15;
     let radial = (1.0 - (dx * dx + dy * dy).sqrt() / 0.52).clamp(0.0, 1.0);
@@ -106,7 +106,7 @@ fn sample_icon(u: f32, v: f32) -> [f32; 4] {
         b = lerp(b, 76.0 / 255.0, rim_strength);
     }
 
-    // Three pill-rounded Ferric waveform bars matching the top-bar brand mark.
+    // Three pill-rounded waveform bars matching the studio brand mark.
     let bars = [
         (0.315_f32, 0.145_f32),
         (0.500_f32, 0.265_f32),
@@ -141,7 +141,7 @@ mod tests {
         // Corner pixel (0, 0) should be fully transparent outside the rounded badge.
         assert_eq!(icon.rgba[3], 0);
 
-        // Center pixel (32, 32) lies on the tall center Ferric bar (warm orange, opaque).
+        // Center pixel (32, 32) lies on the tall center waveform bar (warm orange, opaque).
         let center = ((32 * 64 + 32) * 4) as usize;
         assert_eq!(icon.rgba[center + 3], 255);
         assert!(icon.rgba[center] > 200);

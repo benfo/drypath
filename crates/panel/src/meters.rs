@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use eframe::egui::{self, Stroke};
-use ferric_common::DriverStatus;
+use drypath_common::DriverStatus;
 
 use crate::theme;
 

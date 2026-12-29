@@ -1,4 +1,4 @@
-//! Real-time MMCSS-prioritized WASAPI audio engine for Ferric Audio.
+//! Real-time MMCSS-prioritized WASAPI audio engine for DryPath Audio.
 //!
 //! Hot-path invariants:
 //! - No heap allocations inside the render or capture callbacks.
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use ferric_common::{AudioMode, ExclusiveFallbackReason, SampleType};
+use drypath_common::{AudioMode, ExclusiveFallbackReason, SampleType};
 use rtrb::{Consumer, Producer, RingBuffer};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
@@ -350,7 +350,7 @@ impl AudioEngine {
             let cap_reset_trigger = params.reset_trigger.clone();
 
             let handle = thread::Builder::new()
-                .name("ferric-wasapi-capture".to_string())
+                .name("drypath-wasapi-capture".to_string())
                 .spawn(move || {
                     let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                         capture_thread_main(
@@ -448,7 +448,7 @@ impl AudioEngine {
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let render_stop = Arc::clone(&stop_event);
         let render_handle = thread::Builder::new()
-            .name("ferric-wasapi-render".to_string())
+            .name("drypath-wasapi-render".to_string())
             .spawn(move || {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     render_thread_main(render_stop, params, capture_input, tx);

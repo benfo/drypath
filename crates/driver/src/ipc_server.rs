@@ -10,8 +10,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use ferric_common::ipc::MAX_IPC_FRAME_BYTES;
-use ferric_common::{
+use drypath_common::ipc::MAX_IPC_FRAME_BYTES;
+use drypath_common::{
     DriverConfig, DriverStatus, EndpointInfo, IpcRequest, IpcResponse, PIPE_NAME, TelemetrySample,
 };
 use windows::Win32::Foundation::{
@@ -22,8 +22,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -52,7 +52,7 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Starts the IPC server listening on the default Ferric Audio pipe (`PIPE_NAME`).
+    /// Starts the IPC server listening on the default DryPath Audio pipe (`PIPE_NAME`).
     pub fn start(handler: Arc<dyn IpcHandler>) -> Result<Self, String> {
         Self::start_on(PIPE_NAME, handler)
     }
@@ -68,7 +68,7 @@ impl IpcServer {
 
         let listener_stop = Arc::clone(&stop_event);
         let accept_thread = thread::Builder::new()
-            .name("ferric-ipc-server".to_string())
+            .name("drypath-ipc-server".to_string())
             .spawn(move || {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     accept_loop(pipe_name_owned, initial_pipe, listener_stop, handler);
@@ -110,7 +110,7 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle, String> {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_BYTES,
             PIPE_BUFFER_BYTES,
@@ -199,7 +199,7 @@ fn accept_loop(
         let client_stop = Arc::clone(&stop_event);
         let client_handler = Arc::clone(&handler);
         if let Ok(join) = thread::Builder::new()
-            .name("ferric-ipc-client".to_string())
+            .name("drypath-ipc-client".to_string())
             .spawn(move || {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     handle_client(pipe, client_stop, client_handler);
@@ -511,7 +511,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use ferric_common::{AudioMode, EndpointDirection, IpcClient};
+    use drypath_common::{AudioMode, EndpointDirection, IpcClient};
 
     use super::*;
 
@@ -520,7 +520,7 @@ mod tests {
     fn unique_test_pipe() -> String {
         let pid = std::process::id();
         let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\ferric-audio-ipc-test-{pid}-{seq}")
+        format!(r"\\.\pipe\drypath-audio-ipc-test-{pid}-{seq}")
     }
 
     struct MockHandler {

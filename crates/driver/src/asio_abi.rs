@@ -236,12 +236,12 @@ pub fn write_c_string(dst: &mut [c_char], text: &str) {
     dst[copy_len] = 0;
 }
 
-/// Converts a `ferric_common::SampleType` to the corresponding ASIO little-endian sample type.
-pub const fn to_asio_sample_type(sample_type: ferric_common::SampleType) -> AsioSampleType {
+/// Converts a `drypath_common::SampleType` to the corresponding ASIO little-endian sample type.
+pub const fn to_asio_sample_type(sample_type: drypath_common::SampleType) -> AsioSampleType {
     match sample_type {
-        ferric_common::SampleType::Float32 => ASIOST_FLOAT32_LSB,
-        ferric_common::SampleType::Int24 => ASIOST_INT24_LSB,
-        ferric_common::SampleType::Int16 => ASIOST_INT16_LSB,
+        drypath_common::SampleType::Float32 => ASIOST_FLOAT32_LSB,
+        drypath_common::SampleType::Int24 => ASIOST_INT24_LSB,
+        drypath_common::SampleType::Int16 => ASIOST_INT16_LSB,
     }
 }
 

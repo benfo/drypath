@@ -1,7 +1,7 @@
 //! Allocation-free, lock-free real-time audio sample format conversion between planar ASIO
 //! buffers and interleaved WASAPI device buffers.
 
-use ferric_common::SampleType;
+use drypath_common::SampleType;
 
 /// Concrete interleaved PCM/Float wire format negotiated with WASAPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

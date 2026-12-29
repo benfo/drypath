@@ -1,12 +1,20 @@
 param(
     [ValidateSet("debug", "release")]
-    [string]$Profile = "release"
+    [string]$Profile = "release",
+    [string]$DllPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Split-Path -Parent $PSScriptRoot
-$DllPath = Join-Path $RepoRoot "target\$Profile\ferric_audio.dll"
+if (-not $DllPath) {
+    $LocalDll = Join-Path $PSScriptRoot "DryPath.dll"
+    if (Test-Path $LocalDll) {
+        $DllPath = $LocalDll
+    } else {
+        $RepoRoot = Split-Path -Parent $PSScriptRoot
+        $DllPath = Join-Path $RepoRoot "target\$Profile\DryPath.dll"
+    }
+}
 
 if (-not (Test-Path $DllPath)) {
     Write-Error "DLL not found at $DllPath."
@@ -32,4 +40,4 @@ if ($proc.ExitCode -ne 0) {
     Write-Error "regsvr32 /u failed with exit code $($proc.ExitCode)."
 }
 
-Write-Host "Successfully unregistered Ferric Audio."
+Write-Host "Successfully unregistered DryPath Audio."

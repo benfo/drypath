@@ -1,5 +1,6 @@
 #![cfg(windows)]
-#![allow(clippy::missing_safety_doc)]
+// Crate name `DryPath` uses PascalCase so Cargo emits `DryPath.dll` directly on Windows.
+#![allow(non_snake_case, clippy::missing_safety_doc)]
 
 pub mod asio_abi;
 pub mod com;

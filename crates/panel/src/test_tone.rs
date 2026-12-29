@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use ferric_common::win_com::{
+use drypath_common::win_com::{
     CoTaskMemBox, ComGuard, create_device_enumerator, get_device_friendly_name,
     try_enable_raw_stream_properties,
 };
-use ferric_common::{
+use drypath_common::{
     AudioMode, DriverConfig, ExclusiveFallbackReason, SampleType, TEST_TONE_RELEASED_EVENT_NAME,
     TEST_TONE_STOP_EVENT_NAME,
 };
@@ -289,7 +289,7 @@ struct SharedToneState {
     peak_bits: AtomicU32,
 }
 
-/// Manages a direct WASAPI test tone playback thread owned by `ferric-panel.exe`.
+/// Manages a direct WASAPI test tone playback thread owned by `DryPathPanel.exe`.
 pub struct TestTonePlayer {
     channel: TestToneChannel,
     shared: Arc<SharedToneState>,
@@ -381,7 +381,7 @@ impl TestTonePlayer {
         let thread_stop = Arc::clone(&stop_event);
         let thread_settings = settings.clone();
         let handle = thread::Builder::new()
-            .name("ferric-panel-test-tone".to_string())
+            .name("drypath-panel-test-tone".to_string())
             .spawn(move || {
                 tone_thread_main(thread_settings, shared, thread_stop, startup_tx, err_tx);
             })
@@ -988,7 +988,7 @@ fn tone_thread_main(
         return;
     }
 
-    // Named kernel events allow `ferric_audio.dll` to instantaneously preempt the Test Tone
+    // Named kernel events allow `DryPath.dll` to instantaneously preempt the Test Tone
     // before opening Exclusive mode when an ASIO host (e.g. Melodics) launches.
     let external_stop = OwnedEvent::new_named(TEST_TONE_STOP_EVENT_NAME, true).ok();
     let released_event = OwnedEvent::new_named(TEST_TONE_RELEASED_EVENT_NAME, true).ok();

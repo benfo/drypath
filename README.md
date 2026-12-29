@@ -1,32 +1,42 @@
-# Ferric Audio
+# DryPath Audio
 
-A low-latency, hardware-agnostic Windows ASIO driver written in Rust. It talks directly to WASAPI without a PortAudio layer and pairs a minimal in-process COM DLL (`ferric_audio.dll`) with a standalone out-of-process control panel (`ferric-panel.exe`).
+A free, low-latency, hardware-agnostic Windows ASIO driver written in Rust. It talks directly to WASAPI without a PortAudio layer and pairs a minimal in-process COM DLL (`DryPath.dll`) with a standalone out-of-process control panel (`DryPathPanel.exe`).
 
 ## Features
 
-- **Direct WASAPI engine:** Low-latency Shared Mode via `IAudioClient3` and bit-perfect Exclusive Mode, with optional Exclusive-to-Shared fallback and idle auto-release.
-- **Real-time safe audio path:** Zero-allocation callback path, MMCSS `"Pro Audio"` thread priority, panic isolation across every COM/ASIO boundary, and hardware-derived latency reporting.
+- **Direct WASAPI engine:** Low-latency Shared Mode via `IAudioClient3` (with Raw Mode and 1-period pacing) and bit-perfect Exclusive Mode (with aligned buffer probing, optional Exclusive-to-Shared fallback, and idle auto-release).
+- **Real-time safe audio path:** Zero-allocation callback path, MMCSS `"Pro Audio"` thread scheduling with critical priority, panic isolation across every COM/ASIO boundary, and hardware-derived latency reporting.
 - **Split I/O and desktop loopback:** Separate input and output devices bridged by lock-free `rtrb` ring buffers with adaptive clock-drift compensation (Cubic Hermite resampling), plus WASAPI Loopback capture for recording desktop audio.
 - **Device hot-plug recovery:** Watches Windows audio endpoint changes via `IMMNotificationClient` and requests a clean host reset (`kAsioResetRequest`) on disconnect or default-device changes.
-- **Out-of-process control panel:** Native `eframe`/`egui` GUI connected over a Named Pipe (`\\.\pipe\ferric-audio-driver`) with per-host auto profiles, live dBFS meters, inline `(?)` help tooltips, clock-drift/latency breakdown diagnostics, an inline latency advisor, and a built-in 440 Hz test tone.
+- **Out-of-process control panel:** Native `eframe`/`egui` GUI connected over a local-only Named Pipe (`\\.\pipe\drypath-audio`) with per-host auto profiles, live dBFS meters, inline `(?)` help tooltips, clock-drift/latency breakdown diagnostics, an inline latency advisor, and a built-in 440 Hz test tone.
+
+## Download & Install
+
+1. Download **`DryPathAudio-0.1.0-Setup.exe`** from the [Releases](https://github.com/benfo/drypath-audio/releases) page.
+2. Run the installer — it installs `DryPath.dll` and `DryPathPanel.exe` to `C:\Program Files\DryPath Audio\`, registers the 64-bit ASIO driver automatically, and adds **DryPath Audio Control Panel** to the Start Menu.
+3. Open your DAW or music app and select **DryPath Audio** as your ASIO device.
+
+> **Windows SmartScreen note:** Because early open-source releases are not yet Authenticode-signed, Windows Defender SmartScreen may display *"Windows protected your PC"* on first run. Click **More info → Run anyway** (you can verify the download against `SHA256SUMS.txt` on the release page, or build from source below).
+
+A **portable ZIP** (`DryPathAudio-0.1.0-windows-x64-portable.zip`) is also included on each release with `register.ps1` and `unregister.ps1` helpers. No separate Visual C++ Redistributable is required.
 
 ## Architecture
 
-Ferric Audio separates the real-time audio path (inside the host process) from the configuration UI (out-of-process) so GUI rendering never contends with audio callbacks or host graphics contexts.
+DryPath Audio separates the real-time audio path (inside the host process) from the configuration UI (out-of-process) so GUI rendering never contends with audio callbacks or host graphics contexts.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
-  <img alt="Ferric Audio Architecture" src="docs/architecture-light.svg" width="100%">
+  <img alt="DryPath Audio Architecture" src="docs/architecture-light.svg" width="100%">
 </picture>
 
 ## Requirements
 
 - Windows 10 or Windows 11 (64-bit `x86_64`)
-- A 64-bit ASIO-compatible host (Ableton Live, FL Studio, Reaper, Cubase, standalone synths, etc.)
-- Rust 1.85+ (edition 2024) to build from source
+- A 64-bit ASIO-compatible host (Ableton Live, FL Studio, Reaper, Cubase, Melodics, standalone synths, etc.)
+- Rust 1.85+ (edition 2024) if building from source
 
-## Quick Start
+## Building from Source
 
 Build both the driver DLL and the control panel, then register the driver:
 
@@ -35,12 +45,12 @@ cargo build --release --workspace
 .\scripts\register.ps1
 ```
 
-`register.ps1` prompts for elevation (UAC) and registers `target\release\ferric_audio.dll` with `regsvr32`. Keep `ferric-panel.exe` in the same directory as `ferric_audio.dll` so your host's **Control Panel** button can launch it.
+`register.ps1` prompts for elevation (UAC) and registers `target\release\DryPath.dll` with `regsvr32`. Keep `DryPathPanel.exe` in the same directory as `DryPath.dll` so your host's **Control Panel** button can launch it.
 
-Once registered, select **Ferric Audio** in your audio application's ASIO device list. You can also open the panel directly:
+Once registered, select **DryPath Audio** in your audio application's ASIO device list. You can also open the panel directly:
 
 ```powershell
-.\target\release\ferric-panel.exe
+.\target\release\DryPathPanel.exe
 ```
 
 To unregister the driver:
@@ -53,7 +63,7 @@ Pass `-Profile debug` to either script when testing debug builds.
 
 ## Configuration
 
-Settings are stored per-user at `%APPDATA%\ferric-audio\config.toml` and can be edited through `ferric-panel.exe` or directly by hand. Per-application overrides live under `[host_profiles."<Executable>.exe"]` and are matched automatically when a host loads the driver:
+Settings are stored per-user at `%APPDATA%\drypath-audio\config.toml` and can be edited through `DryPathPanel.exe` or directly by hand. Per-application overrides live under `[host_profiles."<Executable>.exe"]` and are matched automatically when a host loads the driver:
 
 ```toml
 mode = "Shared"                  # "Shared" (IAudioClient3) or "Exclusive"
@@ -77,12 +87,13 @@ Setting `input_device_id = "loopback:default"` (or selecting a **Desktop Audio (
 
 | Path | Description |
 | --- | --- |
-| `crates/driver` | `ferric_audio.dll` (`cdylib`): COM class factory, `IASIO` vtable, WASAPI engine, drift resampler, hot-plug watcher, and Named Pipe IPC server. |
-| `crates/panel` | `ferric-panel.exe` (`bin`): Standalone GUI control panel, meters, diagnostics, latency advisor, and WASAPI test tone. |
+| `crates/driver` | `DryPath.dll` (`cdylib`): COM class factory, `IASIO` vtable, WASAPI engine, drift resampler, hot-plug watcher, and Named Pipe IPC server. |
+| `crates/panel` | `DryPathPanel.exe` (`bin`): Standalone GUI control panel, meters, diagnostics, latency advisor, and WASAPI test tone. |
 | `crates/common` | Shared TOML config schema, IPC protocol/client, COM helpers, and WASAPI endpoint enumeration. |
+| `installer/` | Inno Setup 6 Windows installer script (`DryPathAudio.iss`). |
 | `scripts/` | Auto-elevating `register.ps1` and `unregister.ps1` helpers. |
 
-See [rust_asio_driver_spec.md](rust_asio_driver_spec.md) for the technical specification and [TASKS.md](TASKS.md) for implementation status and roadmap.
+See [rust_asio_driver_spec.md](rust_asio_driver_spec.md) for the technical specification, [CHANGELOG.md](CHANGELOG.md) for release history, and [TASKS.md](TASKS.md) for implementation status and roadmap.
 
 ## Development
 
@@ -94,11 +105,11 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Run the control panel directly
-cargo run -p ferric-panel
+cargo run -p drypath-panel
 ```
 
 ## License
 
-Licensed under [GPL-3.0-or-later](Cargo.toml).
+Licensed under [GPL-3.0-or-later](LICENSE).
 
-ASIO is a trademark and software of Steinberg Media Technologies GmbH. Ferric Audio is an independent project and is not affiliated with or endorsed by Steinberg.
+ASIO is a trademark and software of Steinberg Media Technologies GmbH. DryPath Audio is an independent project and is not affiliated with or endorsed by Steinberg.

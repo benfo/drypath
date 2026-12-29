@@ -1,5 +1,5 @@
-//! Windows WASAPI endpoint enumeration shared by both `ferric-driver` (over IPC)
-//! and `ferric-panel` (for offline device selection when no ASIO host is active).
+//! Windows WASAPI endpoint enumeration shared by both `drypath-driver` (over IPC)
+//! and `drypath-panel` (for offline device selection when no ASIO host is active).
 
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IAudioClient, IAudioClient3, WAVEFORMATEX, eCapture, eConsole, eRender,

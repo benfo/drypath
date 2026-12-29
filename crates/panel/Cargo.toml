@@ -1,15 +1,17 @@
 [package]
-name = "ferric-panel"
+name = "drypath-panel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description.workspace = true
+repository.workspace = true
 
 [[bin]]
-name = "ferric-panel"
+name = "DryPathPanel"
 path = "src/main.rs"
 
 [dependencies]
 eframe.workspace = true
-ferric-common.workspace = true
+drypath-common.workspace = true
 windows.workspace = true
 windows-core.workspace = true

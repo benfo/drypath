@@ -3,17 +3,17 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use ferric_common::DRIVER_CLSID_PARTS;
+use drypath_common::DRIVER_CLSID_PARTS;
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, E_POINTER, HMODULE,
     S_FALSE, S_OK,
 };
 use windows_core::{BOOL, GUID, HRESULT};
 
-use crate::driver::FerricAsioDriver;
+use crate::driver::DryPathAsioDriver;
 use crate::ffi_guard;
 
-pub const CLSID_FERRIC_AUDIO: GUID = GUID::from_values(
+pub const CLSID_DRYPATH_AUDIO: GUID = GUID::from_values(
     DRIVER_CLSID_PARTS.0,
     DRIVER_CLSID_PARTS.1,
     DRIVER_CLSID_PARTS.2,
@@ -80,7 +80,7 @@ pub unsafe fn dll_get_class_object(
     }
 
     let clsid = unsafe { *rclsid };
-    if clsid != CLSID_FERRIC_AUDIO {
+    if clsid != CLSID_DRYPATH_AUDIO {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
@@ -212,7 +212,7 @@ unsafe extern "system" fn cf_create_instance(
             return E_POINTER;
         }
 
-        let driver = FerricAsioDriver::new_raw();
+        let driver = DryPathAsioDriver::new_raw();
         let vtbl = unsafe { &*(*driver).lp_vtbl };
         let hr = unsafe { (vtbl.query_interface)(driver.cast(), riid, ppv_object) };
         unsafe {

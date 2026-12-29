@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use ferric_common::win_com::create_device_enumerator;
-use ferric_common::{InputSource, parse_input_source};
+use drypath_common::win_com::create_device_enumerator;
+use drypath_common::{InputSource, parse_input_source};
 use windows::Win32::Foundation::{PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMNotificationClient,
@@ -199,11 +199,11 @@ fn pcwstr_to_opt_string(ptr: &PCWSTR) -> Option<String> {
 }
 
 #[implement(IMMNotificationClient)]
-struct FerricNotificationClient {
+struct DryPathNotificationClient {
     shared: Arc<HotplugShared>,
 }
 
-impl IMMNotificationClient_Impl for FerricNotificationClient_Impl {
+impl IMMNotificationClient_Impl for DryPathNotificationClient_Impl {
     fn OnDeviceStateChanged(
         &self,
         pwstrdeviceid: &PCWSTR,
@@ -247,7 +247,7 @@ impl IMMNotificationClient_Impl for FerricNotificationClient_Impl {
         pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows_core::Result<()> {
         ffi_guard(Ok(()), || {
-            // Ferric opens default endpoints with `eConsole`; ignore duplicate `eMultimedia` /
+            // DryPath opens default endpoints with `eConsole`; ignore duplicate `eMultimedia` /
             // `eCommunications` notifications Windows emits alongside it.
             if role != eConsole {
                 return Ok(());
@@ -330,7 +330,7 @@ impl HotplugWatcher {
         let thread_shared = Arc::clone(&shared);
 
         let handle = thread::Builder::new()
-            .name("ferric-hotplug-watcher".to_string())
+            .name("drypath-hotplug-watcher".to_string())
             .spawn(move || {
                 let _ = panic::catch_unwind(AssertUnwindSafe(|| {
                     hotplug_thread_main(
@@ -426,7 +426,7 @@ fn hotplug_thread_main(
         }
     };
 
-    let client: IMMNotificationClient = FerricNotificationClient {
+    let client: IMMNotificationClient = DryPathNotificationClient {
         shared: Arc::clone(&shared),
     }
     .into();

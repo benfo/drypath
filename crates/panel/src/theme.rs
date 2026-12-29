@@ -61,7 +61,7 @@ pub const DARK: Palette = Palette {
     fg_secondary: Color32::from_rgb(186, 186, 198),
     fg_muted: Color32::from_rgb(128, 128, 144),
 
-    // Warm Ferric copper-amber accent
+    // Warm copper-amber accent
     accent: Color32::from_rgb(229, 122, 68),
     accent_hover: Color32::from_rgb(241, 139, 87),
     accent_active: Color32::from_rgb(204, 102, 50),
@@ -90,7 +90,7 @@ pub const LIGHT: Palette = Palette {
     fg_secondary: Color32::from_rgb(76, 76, 89),
     fg_muted: Color32::from_rgb(120, 120, 136),
 
-    // Rich Ferric copper accent calibrated for light surfaces
+    // Rich copper accent calibrated for light surfaces
     accent: Color32::from_rgb(212, 98, 42),
     accent_hover: Color32::from_rgb(192, 84, 32),
     accent_active: Color32::from_rgb(168, 72, 26),
@@ -521,7 +521,7 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: Optio
     }
 }
 
-/// Warm Ferric primary action button.
+/// Warm primary action button.
 pub fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     let p = palette(ui);
     ui.scope(|ui| {

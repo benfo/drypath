@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC C runtime so DryPath.dll and DryPathPanel.exe run on
+# clean Windows 10/11 machines without requiring a separate VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]
