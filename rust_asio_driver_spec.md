@@ -81,9 +81,9 @@ flowchart LR
 
 ## 4. `crates/panel` — Standalone Control Panel
 
-- **UI Stack:** `eframe` / `egui 0.38` with a neutral Light/Dark OS-following theme (`theme.rs`), scrollable content, and a pinned footer keeping Save/Reset always reachable.
-- **Audio Tab:** Host status & live meters (hiding input/round-trip metrics when input is disabled), per-host profile selector, mode toggle (`Shared` / `Exclusive`), Output/Input (including grouped *Desktop Audio (Loopback)*) and Buffer Size selectors, inline Latency Advisor (`advisor.rs`), and a collapsible **Engine Tuning** section (sample rate, sample format, exclusive fallback/auto-release, drift compensation).
-- **Diagnostics Tab:** Stacked latency breakdown bar (`Engine` + `Buffer` + `Drift Ring`), live clock-drift (ppm), capture ring fill/target gauge, resettable xrun counter, a direct-WASAPI 440 Hz (-18 dBFS) `Both / L / R` test tone (`test_tone.rs`, auto-disabled while a host streams), and quick links to Windows Sound Settings / `mmsys.cpl`.
+- **UI Stack:** `eframe` / `egui 0.38` with a neutral Light/Dark OS-following theme (`theme.rs`), inline `(?)` hover help badges for non-obvious controls and metrics, scrollable content, and a pinned footer keeping Save/Reset always reachable.
+- **Audio Tab:** Host status & live meters (hiding input/round-trip metrics when input is disabled), per-host profile selector, **Audio Mode** toggle (`Shared (Multi-App)` / `Exclusive (Lowest Latency)`), Output/Input (including grouped *Microphones & Line Inputs* and *Desktop Audio (Loopback)*) and ms-annotated Buffer Size selectors, inline Latency Advisor (`advisor.rs`), and a collapsible **Advanced Settings** section (sample rate, plain-English sample format, exclusive fallback/auto-release in seconds, clock sync).
+- **Diagnostics Tab:** Stacked latency breakdown bar (`Windows Engine` + `Buffer` + `Sync Buffer`), live clock-drift (`ppm` with health status), **Input Buffer** fill/target gauge, resettable **Dropouts** counter, a direct-WASAPI 440 Hz (-18 dBFS) `Both / L / R` test tone (`test_tone.rs`, auto-disabled while a host streams), and quick links to **Windows Sound Settings** / **Classic Sound Control Panel** plus the settings file path.
 
 ---
 

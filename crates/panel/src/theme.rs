@@ -1,12 +1,25 @@
-//! Clean, neutral desktop theme (Light & Dark) and minimal helpers for `ferric-panel`.
+//! Modern studio-utility theme (Light & Dark), runtime Windows system fonts, and UI helpers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Margin, Sense, Stroke, TextStyle, Vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Sense,
+    Stroke, TextStyle, Vec2,
 };
+
+pub const SEMIBOLD_FAMILY: &str = "Semibold";
+
+pub const ROUND_SM: CornerRadius = CornerRadius::same(5);
+pub const ROUND_MD: CornerRadius = CornerRadius::same(7);
+pub const ROUND_LG: CornerRadius = CornerRadius::same(11);
+pub const ROUND_PILL: CornerRadius = CornerRadius::same(99);
 
 pub struct Palette {
     pub bg_canvas: Color32,
+    pub bg_chrome: Color32,
     pub bg_card: Color32,
+    pub bg_elevated: Color32,
     pub bg_input: Color32,
     pub bg_input_hover: Color32,
     pub bg_input_active: Color32,
@@ -31,60 +44,62 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg_canvas: Color32::from_rgb(24, 24, 27),
-    bg_card: Color32::from_rgb(31, 31, 36),
-    bg_input: Color32::from_rgb(39, 39, 45),
-    bg_input_hover: Color32::from_rgb(49, 49, 57),
-    bg_input_active: Color32::from_rgb(58, 58, 67),
-    bg_track: Color32::from_rgb(18, 18, 21),
+    bg_canvas: Color32::from_rgb(18, 18, 21),
+    bg_chrome: Color32::from_rgb(22, 22, 26),
+    bg_card: Color32::from_rgb(26, 26, 31),
+    bg_elevated: Color32::from_rgb(33, 33, 40),
+    bg_input: Color32::from_rgb(34, 34, 41),
+    bg_input_hover: Color32::from_rgb(44, 44, 53),
+    bg_input_active: Color32::from_rgb(52, 52, 63),
+    bg_track: Color32::from_rgb(14, 14, 17),
 
-    border_subtle: Color32::from_rgb(44, 44, 51),
-    border: Color32::from_rgb(56, 56, 65),
-    border_hover: Color32::from_rgb(78, 78, 90),
+    border_subtle: Color32::from_rgb(40, 40, 49),
+    border: Color32::from_rgb(54, 54, 65),
+    border_hover: Color32::from_rgb(80, 80, 95),
 
-    fg_primary: Color32::from_rgb(242, 242, 245),
-    fg_secondary: Color32::from_rgb(182, 182, 192),
-    fg_muted: Color32::from_rgb(130, 130, 142),
+    fg_primary: Color32::from_rgb(244, 244, 248),
+    fg_secondary: Color32::from_rgb(186, 186, 198),
+    fg_muted: Color32::from_rgb(128, 128, 144),
 
-    accent: Color32::from_rgb(47, 124, 246),
-    accent_hover: Color32::from_rgb(66, 138, 250),
-    accent_active: Color32::from_rgb(36, 104, 214),
+    // Warm Ferric copper-amber accent
+    accent: Color32::from_rgb(229, 122, 68),
+    accent_hover: Color32::from_rgb(241, 139, 87),
+    accent_active: Color32::from_rgb(204, 102, 50),
 
-    success: Color32::from_rgb(56, 196, 118),
-    warning: Color32::from_rgb(230, 172, 60),
-    error: Color32::from_rgb(230, 86, 86),
-    info: Color32::from_rgb(76, 154, 255),
+    success: Color32::from_rgb(52, 204, 126),
+    warning: Color32::from_rgb(238, 178, 64),
+    error: Color32::from_rgb(238, 92, 92),
+    info: Color32::from_rgb(96, 165, 250),
 };
 
 pub const LIGHT: Palette = Palette {
     bg_canvas: Color32::from_rgb(245, 245, 247),
+    bg_chrome: Color32::from_rgb(255, 255, 255),
     bg_card: Color32::from_rgb(255, 255, 255),
-    bg_input: Color32::from_rgb(248, 248, 250),
-    bg_input_hover: Color32::from_rgb(236, 236, 241),
+    bg_elevated: Color32::from_rgb(246, 246, 249),
+    bg_input: Color32::from_rgb(249, 249, 251),
+    bg_input_hover: Color32::from_rgb(238, 238, 244),
     bg_input_active: Color32::from_rgb(255, 255, 255),
-    bg_track: Color32::from_rgb(230, 230, 236),
+    bg_track: Color32::from_rgb(232, 232, 239),
 
-    border_subtle: Color32::from_rgb(226, 226, 232),
-    border: Color32::from_rgb(204, 204, 214),
-    border_hover: Color32::from_rgb(168, 168, 180),
+    border_subtle: Color32::from_rgb(228, 228, 235),
+    border: Color32::from_rgb(206, 206, 217),
+    border_hover: Color32::from_rgb(168, 168, 184),
 
-    fg_primary: Color32::from_rgb(24, 24, 28),
-    fg_secondary: Color32::from_rgb(72, 72, 82),
-    fg_muted: Color32::from_rgb(115, 115, 128),
+    fg_primary: Color32::from_rgb(22, 22, 27),
+    fg_secondary: Color32::from_rgb(76, 76, 89),
+    fg_muted: Color32::from_rgb(120, 120, 136),
 
-    accent: Color32::from_rgb(37, 99, 235),
-    accent_hover: Color32::from_rgb(29, 78, 216),
-    accent_active: Color32::from_rgb(30, 64, 175),
+    // Rich Ferric copper accent calibrated for light surfaces
+    accent: Color32::from_rgb(212, 98, 42),
+    accent_hover: Color32::from_rgb(192, 84, 32),
+    accent_active: Color32::from_rgb(168, 72, 26),
 
     success: Color32::from_rgb(22, 163, 74),
-    warning: Color32::from_rgb(194, 120, 3),
+    warning: Color32::from_rgb(202, 124, 12),
     error: Color32::from_rgb(220, 38, 38),
     info: Color32::from_rgb(37, 99, 235),
 };
-
-const ROUND_SM: CornerRadius = CornerRadius::same(3);
-const ROUND_MD: CornerRadius = CornerRadius::same(4);
-const ROUND_LG: CornerRadius = CornerRadius::same(6);
 
 /// Returns the active [`Palette`] for the current Light or Dark theme.
 pub fn palette(ui: &egui::Ui) -> &'static Palette {
@@ -95,44 +110,140 @@ pub fn palette(ui: &egui::Ui) -> &'static Palette {
     }
 }
 
-/// Installs both Light and Dark styles so egui follows the OS theme and supports live switching.
+/// Returns a `FontFamily` referencing the Semibold UI typeface.
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name(Arc::from(SEMIBOLD_FAMILY))
+}
+
+/// Convenience helper for Semibold proportional `RichText`.
+pub fn semibold(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).family(semibold_family())
+}
+
+/// Installs runtime Windows system fonts plus both Light and Dark styles so egui follows the OS theme.
 pub fn install(ctx: &egui::Context) {
+    install_system_fonts(ctx);
     apply_theme(ctx, egui::Theme::Dark, &DARK, true);
     apply_theme(ctx, egui::Theme::Light, &LIGHT, false);
 }
 
+fn read_first_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let win_fonts = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    let local_fonts = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"));
+
+    let mut proportional_candidates = vec![
+        win_fonts.join("segoeui.ttf"),
+        win_fonts.join("SegUIVar.ttf"),
+    ];
+    let mut semibold_candidates = vec![
+        win_fonts.join("seguisb.ttf"),
+        win_fonts.join("segoeuib.ttf"),
+        win_fonts.join("segoeui.ttf"),
+    ];
+    let mut mono_candidates = Vec::new();
+    if let Some(ref local) = local_fonts {
+        mono_candidates.push(local.join("CascadiaMono.ttf"));
+        mono_candidates.push(local.join("CascadiaCode.ttf"));
+    }
+    mono_candidates.push(win_fonts.join("CascadiaMono.ttf"));
+    mono_candidates.push(win_fonts.join("consola.ttf"));
+
+    // Allow user-installed Segoe UI if present in local fonts as a fallback.
+    if let Some(ref local) = local_fonts {
+        proportional_candidates.push(local.join("segoeui.ttf"));
+        semibold_candidates.push(local.join("seguisb.ttf"));
+    }
+
+    let mut semibold_chain = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(bytes) = read_first_font(&proportional_candidates) {
+        let key = "win_ui_regular".to_string();
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, key.clone());
+        semibold_chain.insert(0, key);
+    }
+
+    if let Some(bytes) = read_first_font(&semibold_candidates) {
+        let key = "win_ui_semibold".to_string();
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        semibold_chain.insert(0, key);
+    }
+
+    fonts.families.insert(semibold_family(), semibold_chain);
+
+    if let Some(bytes) = read_first_font(&mono_candidates) {
+        let key = "win_ui_mono".to_string();
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, key);
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool) {
     ctx.style_mut_of(theme, |style| {
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(16.0, FontFamily::Proportional),
-        );
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::new(12.5, FontFamily::Proportional));
+            .insert(TextStyle::Heading, FontId::new(17.0, semibold_family()));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(12.5, FontFamily::Proportional),
+            FontId::new(13.0, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
+            FontId::new(12.0, FontFamily::Proportional),
         );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(11.5, FontFamily::Monospace),
-        );
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
 
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(9.0, 4.0);
-        style.spacing.interact_size = Vec2::new(36.0, 22.0);
-        style.spacing.icon_width = 14.0;
-        style.spacing.icon_spacing = 6.0;
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.interact_size = Vec2::new(40.0, 30.0);
+        style.spacing.combo_height = 260.0;
+        style.spacing.icon_width = 16.0;
+        style.spacing.icon_spacing = 8.0;
         style.spacing.scroll = egui::style::ScrollStyle {
             floating: false,
-            bar_width: 8.0,
-            bar_inner_margin: 2.0,
-            bar_outer_margin: 2.0,
+            bar_width: 6.0,
+            bar_inner_margin: 3.0,
+            bar_outer_margin: 3.0,
             ..egui::style::ScrollStyle::solid()
         };
 
@@ -148,7 +259,7 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
         v.window_stroke = Stroke::new(1.0, p.border);
         v.window_corner_radius = ROUND_LG;
         v.menu_corner_radius = ROUND_MD;
-        v.faint_bg_color = p.bg_card;
+        v.faint_bg_color = p.bg_elevated;
         v.extreme_bg_color = p.bg_track;
         v.text_edit_bg_color = Some(p.bg_input);
         v.warn_fg_color = p.warning;
@@ -158,7 +269,7 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
             p.accent.r(),
             p.accent.g(),
             p.accent.b(),
-            if dark { 55 } else { 38 },
+            if dark { 52 } else { 36 },
         );
         v.selection.stroke = Stroke::new(1.0, p.accent);
 
@@ -185,28 +296,88 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
     });
 }
 
-/// Crisp section container with a subtle hairline border.
+/// Airy modern card container with soft corners and hairline border.
 pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    section_with_help(ui, title, None, body);
+}
+
+/// Airy modern card container with an optional quiet `(?)` tooltip next to the section title.
+pub fn section_with_help(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: Option<&str>,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     let p = palette(ui);
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_LG)
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(title)
-                    .size(11.5)
-                    .strong()
-                    .color(p.fg_muted),
-            );
-            ui.add_space(4.0);
+            if let Some(tip) = help {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(semibold(title).size(12.5).color(p.fg_muted));
+                    help_badge(ui, tip);
+                });
+            } else {
+                ui.label(semibold(title).size(12.5).color(p.fg_muted));
+            }
+            ui.add_space(10.0);
             body(ui);
         });
 }
 
-/// Crisp collapsible section container (collapsed by default for progressive disclosure).
+/// Quiet circular `?` badge that stays low-contrast at rest and highlights warmly on hover.
+pub fn help_badge(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let p = palette(ui);
+    let size = Vec2::splat(15.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let hovered = resp.hovered();
+    let stroke_color = if hovered {
+        p.accent
+    } else {
+        Color32::from_rgba_unmultiplied(p.fg_muted.r(), p.fg_muted.g(), p.fg_muted.b(), 85)
+    };
+    let text_color = if hovered {
+        p.accent
+    } else {
+        Color32::from_rgba_unmultiplied(p.fg_muted.r(), p.fg_muted.g(), p.fg_muted.b(), 170)
+    };
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 26)
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let painter = ui.painter();
+    let center = rect.center();
+    painter.circle(center, 6.5, fill, Stroke::new(1.0, stroke_color));
+    painter.text(
+        center + Vec2::new(0.0, 0.2),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        FontId::new(10.0, FontFamily::Proportional),
+        text_color,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::Help)
+        .on_hover_text(tooltip)
+}
+
+/// Standard form label paired with a quiet inline `(?)` help badge.
+pub fn label_with_help(ui: &mut egui::Ui, text: &str, tooltip: &str) {
+    let p = palette(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new(text).color(p.fg_secondary));
+        help_badge(ui, tooltip);
+    });
+}
+
+/// Airy collapsible card container (collapsed by default for progressive disclosure).
 pub fn collapsible_section(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -220,7 +391,7 @@ pub fn collapsible_section(
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_LG)
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(18, 13))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut header_text = title.to_string();
@@ -229,24 +400,19 @@ pub fn collapsible_section(
             {
                 header_text = format!("{title}  ·  {s}");
             }
-            egui::CollapsingHeader::new(
-                egui::RichText::new(header_text)
-                    .size(11.5)
-                    .strong()
-                    .color(p.fg_muted),
-            )
-            .id_salt(id_salt)
-            .default_open(default_open)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(4.0);
-                body(ui);
-            });
+            egui::CollapsingHeader::new(semibold(header_text).size(12.5).color(p.fg_muted))
+                .id_salt(id_salt)
+                .default_open(default_open)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(10.0);
+                    body(ui);
+                });
         });
 }
 
-/// Subtle tinted inline callout box for contextual advice (warning or info).
-pub fn callout(
+/// Standalone tinted banner card with a crisp left accent stripe for contextual guidance.
+pub fn banner_callout(
     ui: &mut egui::Ui,
     accent: Color32,
     title: &str,
@@ -257,103 +423,170 @@ pub fn callout(
         accent.r(),
         accent.g(),
         accent.b(),
-        if dark { 24 } else { 18 },
+        if dark { 20 } else { 14 },
     );
     let stroke_color = Color32::from_rgba_unmultiplied(
         accent.r(),
         accent.g(),
         accent.b(),
-        if dark { 110 } else { 95 },
+        if dark { 72 } else { 64 },
     );
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke_color))
-        .corner_radius(ROUND_MD)
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(ROUND_LG)
+        .inner_margin(Margin {
+            left: 18,
+            right: 16,
+            top: 13,
+            bottom: 13,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(
-                egui::Label::new(egui::RichText::new(title).strong().size(12.0).color(accent))
-                    .wrap(),
-            );
-            ui.add_space(2.0);
+            ui.add(egui::Label::new(semibold(title).size(13.0).color(accent)).wrap());
+            ui.add_space(4.0);
             body(ui);
+        });
+
+    // Paint a clean rounded vertical accent bar inside the left edge of the banner.
+    let r = frame_resp.response.rect;
+    let stripe = egui::Rect::from_min_max(
+        egui::pos2(r.min.x + 5.0, r.min.y + 8.0),
+        egui::pos2(r.min.x + 8.5, r.max.y - 8.0),
+    );
+    ui.painter()
+        .rect_filled(stripe, CornerRadius::same(2), accent);
+}
+
+/// Recessed KPI stat tile with a small muted label over a crisp value block.
+pub fn kpi_tile(ui: &mut egui::Ui, width: f32, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let p = palette(ui);
+    let inner_w = (width - 26.0).max(60.0);
+    egui::Frame::new()
+        .fill(p.bg_elevated)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(ROUND_MD)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(semibold(label).size(10.5).color(p.fg_muted));
+                body(ui);
+            });
         });
 }
 
-/// Flat right-aligned status indicator (small dot + label) intended for a right-to-left layout.
-pub fn status_indicator(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.spacing_mut().item_spacing.x = 6.0;
-    // In a right-to-left parent layout, adding the label first places it on the right and
-    // places the dot immediately to its left without collapsing available width.
-    if ui.layout().main_dir() == egui::Direction::RightToLeft {
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
-        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.0, color);
-    } else {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.0, color);
-            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
-        });
+/// Soft tinted status pill (dot + label) for the pinned top bar.
+pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: Option<&str>) {
+    let dark = ui.visuals().dark_mode;
+    let fill = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if dark { 28 } else { 20 },
+    );
+    let stroke = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if dark { 80 } else { 68 },
+    );
+
+    let max_pill_w = ui.available_width().max(48.0);
+    let max_label_w = (max_pill_w - 36.0).max(24.0);
+
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(ROUND_PILL)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_max_width((max_pill_w - 22.0).max(32.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.2, color);
+                ui.scope(|ui| {
+                    ui.set_max_width(max_label_w);
+                    ui.add(egui::Label::new(semibold(text).size(12.0).color(color)).truncate());
+                });
+            });
+        })
+        .response;
+
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
     }
 }
 
-/// Standard accented primary button.
+/// Warm Ferric primary action button.
 pub fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     let p = palette(ui);
     ui.scope(|ui| {
         let w = &mut ui.style_mut().visuals.widgets;
         if enabled {
-            for (state, bg) in [
-                (&mut w.inactive, p.accent),
-                (&mut w.hovered, p.accent_hover),
-                (&mut w.active, p.accent_active),
+            for (state, bg, border) in [
+                (&mut w.inactive, p.accent, p.accent),
+                (&mut w.hovered, p.accent_hover, p.accent_hover),
+                (&mut w.active, p.accent_active, p.accent_active),
             ] {
                 state.bg_fill = bg;
                 state.weak_bg_fill = bg;
-                state.bg_stroke = Stroke::new(1.0, p.accent_hover);
+                state.bg_stroke = Stroke::new(1.0, border);
                 state.fg_stroke = Stroke::new(1.0, Color32::WHITE);
             }
         }
         let text_color = if enabled { Color32::WHITE } else { p.fg_muted };
         ui.add_enabled(
             enabled,
-            egui::Button::new(egui::RichText::new(label).color(text_color))
+            egui::Button::new(semibold(label).size(13.0).color(text_color))
                 .corner_radius(ROUND_MD)
-                .min_size(Vec2::new(112.0, 24.0)),
+                .min_size(Vec2::new(124.0, 32.0)),
         )
     })
     .inner
 }
 
-/// Compact neutral segmented control (standard desktop style).
+/// Clean secondary button matching the primary button's height.
+pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let p = palette(ui);
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(13.0).color(p.fg_primary))
+            .corner_radius(ROUND_MD)
+            .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+/// Clean compact pill/track segmented control with generous click targets.
 pub fn segmented<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
     current: &mut T,
     options: &[(T, &str)],
 ) -> bool {
     let p = palette(ui);
+    let dark = ui.visuals().dark_mode;
     let mut changed = false;
     egui::Frame::new()
         .fill(p.bg_track)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_MD)
-        .inner_margin(Margin::same(2))
+        .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
                 for &(value, label) in options {
                     let selected = *current == value;
                     let clicked = ui
                         .scope(|ui| {
-                            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                            ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
                             let w = &mut ui.style_mut().visuals.widgets;
+                            let active_bg = if dark { p.bg_input_active } else { p.bg_card };
                             let (bg, hover, stroke, fg) = if selected {
                                 (
-                                    p.bg_input_active,
-                                    p.bg_input_active,
+                                    active_bg,
+                                    active_bg,
                                     Stroke::new(1.0, p.border),
                                     p.fg_primary,
                                 )
@@ -371,11 +604,13 @@ pub fn segmented<T: PartialEq + Copy>(
                             w.hovered.bg_stroke = stroke;
                             w.active.weak_bg_fill = hover;
                             w.active.bg_stroke = stroke;
-                            ui.add(
-                                egui::Button::new(egui::RichText::new(label).size(12.0).color(fg))
-                                    .corner_radius(ROUND_SM),
-                            )
-                            .clicked()
+                            let text = if selected {
+                                semibold(label).size(12.5).color(fg)
+                            } else {
+                                egui::RichText::new(label).size(12.5).color(fg)
+                            };
+                            ui.add(egui::Button::new(text).corner_radius(ROUND_SM))
+                                .clicked()
                         })
                         .inner;
                     if clicked && !selected {

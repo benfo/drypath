@@ -78,9 +78,9 @@ pub fn evaluate_loopback_hint(
     if same_device {
         let is_excl = config.mode == AudioMode::Exclusive;
         let message = if is_excl {
-            "Loopback and Output use the same playback device. Leave DAW track input monitoring OFF to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so Exclusive Mode will automatically run in Shared Mode."
+            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so Ferric Audio will run in Shared Mode automatically."
         } else {
-            "Loopback and Output use the same playback device. Leave DAW track input monitoring OFF to prevent an audio feedback loop."
+            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop."
         };
         Some(LoopbackHint {
             severity: AdviceSeverity::Warning,
@@ -93,7 +93,7 @@ pub fn evaluate_loopback_hint(
         Some(LoopbackHint {
             severity: AdviceSeverity::Info,
             title: "Hybrid Mode (Exclusive Out + Shared Loopback)".to_string(),
-            message: "Output runs in Exclusive Mode while desktop loopback captures in Shared Mode (resampling automatically if sample rates differ). Keep DAW track monitoring muted if both outputs feed the same speakers.".to_string(),
+            message: "Your Output runs in Exclusive Mode while Desktop Audio records in Shared Mode (resampling automatically if sample rates differ). Mute track input monitoring if both devices play through the same speakers.".to_string(),
             same_device: false,
             suggest_shared: false,
         })
@@ -101,7 +101,7 @@ pub fn evaluate_loopback_hint(
         Some(LoopbackHint {
             severity: AdviceSeverity::Info,
             title: "Desktop Audio Loopback (Shared Mode)".to_string(),
-            message: "Captures Windows Shared-mode playback from the selected output device with zero virtual cables. Keep DAW track monitoring muted if you are already listening to that device directly.".to_string(),
+            message: "Records Windows audio playing through the selected output device — no virtual audio cable needed. Mute track input monitoring in your DAW if you can already hear that device directly.".to_string(),
             same_device: false,
             suggest_shared: false,
         })
@@ -122,22 +122,22 @@ pub fn evaluate_latency_advice(
         return Some(match reason {
             ExclusiveFallbackReason::DeviceInUse => LatencyAdvice {
                 severity: AdviceSeverity::Warning,
-                title: "Fell back to Shared Mode (device busy)".to_string(),
-                message: "Another app is holding exclusive access to this output device. Close that app and click Apply to retry Exclusive Mode, or continue in Shared Mode.".to_string(),
+                title: "Using Shared Mode (device is busy)".to_string(),
+                message: "Another app is currently holding Exclusive access to this output device. Close that app and click Apply & Save to retry Exclusive Mode, or keep using Shared Mode.".to_string(),
                 suggest_exclusive: false,
                 open_classic_sound_cpl: false,
             },
             ExclusiveFallbackReason::ExclusiveNotAllowed => LatencyAdvice {
                 severity: AdviceSeverity::Warning,
-                title: "Fell back to Shared Mode (Exclusive disabled in Windows)".to_string(),
-                message: "Windows blocked Exclusive Mode for this device. Open Sound Control Panel -> device Properties -> Advanced and enable \"Allow applications to take exclusive control of this device\".".to_string(),
+                title: "Using Shared Mode (Exclusive disabled in Windows)".to_string(),
+                message: "Windows blocked Exclusive Mode for this device. Open Classic Sound Control Panel -> device Properties -> Advanced and check \"Allow applications to take exclusive control of this device\".".to_string(),
                 suggest_exclusive: false,
                 open_classic_sound_cpl: true,
             },
             ExclusiveFallbackReason::LoopbackRequiresShared => LatencyAdvice {
                 severity: AdviceSeverity::Warning,
-                title: "Running in Shared Mode (same-device Loopback active)".to_string(),
-                message: "Windows requires Shared Mode when loopback captures the same playback device as your output. Leave DAW track input monitoring OFF to avoid feedback, or choose a different playback device for Loopback to use Exclusive output.".to_string(),
+                title: "Using Shared Mode (same-device Loopback active)".to_string(),
+                message: "Windows requires Shared Mode when Loopback records the same playback device as your Output. Turn off DAW track input monitoring to avoid feedback, or choose a different playback device for Loopback to use Exclusive Output.".to_string(),
                 suggest_exclusive: false,
                 open_classic_sound_cpl: false,
             },
@@ -166,11 +166,11 @@ pub fn evaluate_latency_advice(
         return Some(LatencyAdvice {
             severity: AdviceSeverity::Info,
             title: format!(
-                "Shared buffer capped at {} frames ({actual_ms:.1} ms)",
-                st.actual_period_frames
+                "Using {} frames ({actual_ms:.1} ms) instead of {} frames",
+                st.actual_period_frames, config.buffer_frames
             ),
             message: format!(
-                "This device's Windows driver clamped your requested {}f buffer up to {}f. Disabling Audio Enhancements in Windows Sound Settings often unlocks smaller Shared buffers, or try Exclusive Mode.",
+                "In Shared Mode, Windows raised your buffer from {} frames to this device's minimum of {} frames. Switch to Exclusive Mode for lower latency, or try turning off Audio Enhancements and Spatial Sound in Windows Sound Settings (some drivers stay locked at 10 ms in Shared Mode).",
                 config.buffer_frames, st.actual_period_frames
             ),
             suggest_exclusive: true,
@@ -184,8 +184,8 @@ pub fn evaluate_latency_advice(
     let Some(min_p) = ep.min_period_frames else {
         return Some(LatencyAdvice {
             severity: AdviceSeverity::Info,
-            title: "Low-latency Shared Mode unavailable on this device".to_string(),
-            message: "This audio driver does not advertise small IAudioClient3 Shared buffers. Switch to Exclusive Mode for lower latency, or check for updated OEM audio drivers.".to_string(),
+            title: "Low-latency Shared Mode isn't supported on this device".to_string(),
+            message: "This device's Windows audio driver doesn't support small Shared Mode buffers. Switch to Exclusive Mode for lower latency, or check for updated audio drivers.".to_string(),
             suggest_exclusive: true,
             open_classic_sound_cpl: false,
         });
@@ -197,10 +197,12 @@ pub fn evaluate_latency_advice(
     if min_p > config.buffer_frames {
         return Some(LatencyAdvice {
             severity: AdviceSeverity::Info,
-            title: format!("Shared buffer capped at {min_p} frames ({min_ms:.1} ms)"),
-            message: format!(
-                "Your requested {}f buffer is below this device's Shared Mode minimum ({min_p}f). Disabling Audio Enhancements or Spatial Sound in Windows Sound Settings often lowers the minimum, or switch to Exclusive Mode.",
+            title: format!(
+                "Will use {min_p} frames ({min_ms:.1} ms) instead of {} frames",
                 config.buffer_frames
+            ),
+            message: format!(
+                "In Shared Mode, this device cannot go below {min_p} frames. Switch to Exclusive Mode for lower latency, or try turning off Audio Enhancements and Spatial Sound in Windows Sound Settings (some drivers stay locked at 10 ms in Shared Mode)."
             ),
             suggest_exclusive: true,
             open_classic_sound_cpl: false,
@@ -211,8 +213,8 @@ pub fn evaluate_latency_advice(
     if min_ms >= SUBOPTIMAL_SHARED_MIN_MS {
         return Some(LatencyAdvice {
             severity: AdviceSeverity::Info,
-            title: format!("High Shared Mode floor ({min_p} frames / {min_ms:.1} ms)"),
-            message: "Windows Audio Enhancements or Spatial Sound may be locking this device to a 10 ms Shared period. Disabling enhancements in Sound Settings or switching to Exclusive Mode typically reduces latency to 2–3 ms.".to_string(),
+            title: format!("Shared Mode minimum is high ({min_p} frames / {min_ms:.1} ms)"),
+            message: "Switch to Exclusive Mode to lower latency (often down to 2–3 ms), or try turning off Audio Enhancements and Spatial Sound in Windows Sound Settings (some drivers stay locked at 10 ms in Shared Mode).".to_string(),
             suggest_exclusive: true,
             open_classic_sound_cpl: false,
         });
@@ -237,6 +239,23 @@ pub fn open_windows_sound_settings(classic_cpl: bool) -> Result<(), String> {
     };
     res.map(|_| ())
         .map_err(|e| format!("Failed to open Windows Sound Settings: {e}"))
+}
+
+/// Opens Windows Explorer to the configuration directory (selecting the config file if it exists).
+pub fn open_config_folder(config_file: &std::path::Path) -> Result<(), String> {
+    let mut cmd = Command::new("explorer.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if config_file.exists() {
+        cmd.arg(format!("/select,{}", config_file.display()));
+    } else if let Some(parent) = config_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        cmd.arg(parent);
+    } else {
+        cmd.arg(config_file);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open settings folder: {e}"))
 }
 
 #[cfg(test)]
@@ -282,6 +301,8 @@ mod tests {
         assert_eq!(advice.severity, AdviceSeverity::Info);
         assert!(advice.suggest_exclusive);
         assert!(advice.title.contains("480 frames"));
+        assert!(advice.title.contains("128 frames"));
+        assert!(!advice.title.contains("capped"));
     }
 
     #[test]

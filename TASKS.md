@@ -21,7 +21,7 @@ cargo build --release --workspace
 - [x] **Adaptive Drift Compensation & Hot-Plug Recovery:** PI fill-level controller + 4-point Cubic Hermite resampler (`drift.rs`) and `IMMNotificationClient` watcher with debounced `kAsioResetRequest` recovery (`hotplug.rs`).
 - [x] **WASAPI Loopback Input:** `loopback:default` / `loopback:<id>` capture with silent render keepalive, `AUTOCONVERTPCM` rate matching, automatic Shared downgrade on same-device Exclusive conflict, and hot-plug default-render tracking.
 - [x] **Per-Host Profiles & IPC:** Overlapped Named Pipe IPC (`\\.\pipe\ferric-audio-driver`), case-insensitive `[host_profiles."<App>.exe"]` overrides in `config.toml`, and Win32 event handoff for clean test-tone release.
-- [x] **Standalone Control Panel (`crates/panel`):** `eframe`/`egui 0.38` UI with OS-following Light/Dark theme, **Audio** tab (status/meters, profile switching, mode/device/buffer controls, inline Latency Advisor, collapsible Engine Tuning) and **Diagnostics** tab (latency breakdown bar, clock drift ppm, capture ring gauge, resettable xruns, 440 Hz direct-WASAPI Test Tone, Windows Sound links).
+- [x] **Standalone Control Panel (`crates/panel`):** `eframe`/`egui 0.38` UI with OS-following Light/Dark theme, inline `(?)` hover help, **Audio** tab (status/meters, profile switching, Audio Mode, device & ms-annotated buffer controls, inline Latency Advisor, collapsible **Advanced Settings**) and **Diagnostics** tab (latency breakdown bar, clock drift ppm & input buffer health gauges, resettable dropouts counter, 440 Hz direct-WASAPI Test Tone, Windows Sound links).
 
 ---
 

@@ -8,7 +8,7 @@ A low-latency, hardware-agnostic Windows ASIO driver written in Rust. It talks d
 - **Real-time safe audio path:** Zero-allocation callback path, MMCSS `"Pro Audio"` thread priority, panic isolation across every COM/ASIO boundary, and hardware-derived latency reporting.
 - **Split I/O and desktop loopback:** Separate input and output devices bridged by lock-free `rtrb` ring buffers with adaptive clock-drift compensation (Cubic Hermite resampling), plus WASAPI Loopback capture for recording desktop audio.
 - **Device hot-plug recovery:** Watches Windows audio endpoint changes via `IMMNotificationClient` and requests a clean host reset (`kAsioResetRequest`) on disconnect or default-device changes.
-- **Out-of-process control panel:** Native `eframe`/`egui` GUI connected over a Named Pipe (`\\.\pipe\ferric-audio-driver`) with per-host auto profiles, live dBFS meters, clock-drift/latency breakdown diagnostics, an inline latency advisor, and a built-in 440 Hz test tone.
+- **Out-of-process control panel:** Native `eframe`/`egui` GUI connected over a Named Pipe (`\\.\pipe\ferric-audio-driver`) with per-host auto profiles, live dBFS meters, inline `(?)` help tooltips, clock-drift/latency breakdown diagnostics, an inline latency advisor, and a built-in 440 Hz test tone.
 
 ## Architecture
 

@@ -1,8 +1,8 @@
-//! Real-time dBFS peak level meters with smooth ballistic decay and peak-hold indicators.
+//! Real-time dBFS peak level meters, dB scale ruler, ring fill gauge, and latency breakdown.
 
 use std::time::Instant;
 
-use eframe::egui;
+use eframe::egui::{self, Stroke};
 use ferric_common::DriverStatus;
 
 use crate::theme;
@@ -11,6 +11,11 @@ const MIN_DBFS: f32 = -60.0;
 const PEAK_HOLD_SECS: f32 = 1.2;
 const LEVEL_FALL_DB_PER_SEC: f32 = 36.0;
 const HOLD_FALL_DB_PER_SEC: f32 = 18.0;
+
+const METER_LABEL_W: f32 = 34.0;
+const METER_DB_W: f32 = 66.0;
+const METER_GAP: f32 = 10.0;
+const BAR_HEIGHT: f32 = 14.0;
 
 /// Converts linear amplitude (`0.0..=1.0+`) into dBFS clamped to `[MIN_DBFS, 0.0]`.
 pub fn linear_to_dbfs(linear: f32) -> f32 {
@@ -84,26 +89,47 @@ impl MeterState {
     }
 }
 
-/// Draws a crisp horizontal dBFS meter with green/amber/red zones and peak-hold marker.
+fn meter_bar_width(available_width: f32) -> f32 {
+    (available_width - METER_LABEL_W - METER_DB_W - METER_GAP * 2.0).max(120.0)
+}
+
+/// Draws a taller rounded horizontal dBFS meter with green/amber/red zones and peak-hold tick.
 pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabled: bool) {
     let p = theme::palette(ui);
+    let bar_w = meter_bar_width(ui.available_width());
+
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = METER_GAP;
         let label_color = if enabled { p.fg_secondary } else { p.fg_muted };
         ui.add_sized(
-            [32.0, 16.0],
-            egui::Label::new(egui::RichText::new(label).strong().color(label_color)),
+            [METER_LABEL_W, 18.0],
+            egui::Label::new(theme::semibold(label).size(12.5).color(label_color)),
         );
 
-        let desired_width = (ui.available_width() - 72.0).max(100.0);
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(desired_width, 11.0), egui::Sense::hover());
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(bar_w, BAR_HEIGHT), egui::Sense::hover());
 
         let painter = ui.painter_at(rect);
-        let rounding = egui::CornerRadius::same(2);
-        painter.rect_filled(rect, rounding, p.bg_track);
+        let track_rounding = egui::CornerRadius::same(5);
+        painter.rect_filled(rect, track_rounding, p.bg_track);
+
+        // Subtle reference tick marks inside the track at -24, -12, -6 dB.
+        let inner = rect.shrink(1.5);
+        let tick_color = egui::Color32::from_rgba_unmultiplied(
+            p.fg_muted.r(),
+            p.fg_muted.g(),
+            p.fg_muted.b(),
+            42,
+        );
+        for db in [-24.0_f32, -12.0, -6.0] {
+            let x = inner.min.x + inner.width() * dbfs_to_norm(db);
+            painter.line_segment(
+                [egui::pos2(x, inner.min.y + 1.0), egui::pos2(x, inner.max.y - 1.0)],
+                egui::Stroke::new(1.0, tick_color),
+            );
+        }
 
         if enabled {
-            let inner = rect.shrink(1.0);
             let norm = dbfs_to_norm(state.display_db());
             let yellow_start = dbfs_to_norm(-12.0);
             let red_start = dbfs_to_norm(-3.0);
@@ -114,7 +140,17 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
                     inner.min,
                     egui::pos2(inner.min.x + inner.width() * green_end, inner.max.y),
                 );
-                painter.rect_filled(r, 1, p.success);
+                let rounding = if norm <= yellow_start {
+                    egui::CornerRadius::same(3)
+                } else {
+                    egui::CornerRadius {
+                        nw: 3,
+                        sw: 3,
+                        ne: 0,
+                        se: 0,
+                    }
+                };
+                painter.rect_filled(r, rounding, p.success);
             }
 
             if norm > yellow_start {
@@ -123,7 +159,17 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
                     egui::pos2(inner.min.x + inner.width() * yellow_start, inner.min.y),
                     egui::pos2(inner.min.x + inner.width() * yellow_end, inner.max.y),
                 );
-                painter.rect_filled(r, 0, p.warning);
+                let rounding = if norm <= red_start {
+                    egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 3,
+                        se: 3,
+                    }
+                } else {
+                    egui::CornerRadius::ZERO
+                };
+                painter.rect_filled(r, rounding, p.warning);
             }
 
             if norm > red_start {
@@ -131,13 +177,22 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
                     egui::pos2(inner.min.x + inner.width() * red_start, inner.min.y),
                     egui::pos2(inner.min.x + inner.width() * norm, inner.max.y),
                 );
-                painter.rect_filled(r, 0, p.error);
+                painter.rect_filled(
+                    r,
+                    egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 3,
+                        se: 3,
+                    },
+                    p.error,
+                );
             }
 
             let hold_norm = dbfs_to_norm(state.hold_db());
             if hold_norm > 0.01 {
                 let x = (inner.min.x + inner.width() * hold_norm)
-                    .clamp(inner.min.x + 1.0, inner.max.x - 1.0);
+                    .clamp(inner.min.x + 1.5, inner.max.x - 1.5);
                 let hold_color = if state.hold_db() >= -1.0 {
                     p.error
                 } else {
@@ -152,10 +207,17 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
 
         painter.rect_stroke(
             rect,
-            rounding,
-            egui::Stroke::new(1.0, p.border),
+            track_rounding,
+            egui::Stroke::new(1.0, p.border_subtle),
             egui::StrokeKind::Inside,
         );
+
+        let meter_tip = if enabled {
+            "Peak audio level (dBFS). Green is normal, amber is loud (-12 to -3 dB), and red is near clipping (0 dB)."
+        } else {
+            "Peak audio level meter. Activates automatically when audio is playing."
+        };
+        resp.on_hover_text(meter_tip);
 
         let (db_text, db_color) = if !enabled {
             ("off".to_string(), p.fg_muted)
@@ -164,19 +226,82 @@ pub fn draw_peak_meter(ui: &mut egui::Ui, label: &str, state: &MeterState, enabl
         } else {
             (format!("{:.1} dB", state.display_db()), p.fg_secondary)
         };
-        ui.add_sized(
-            [62.0, 16.0],
-            egui::Label::new(
-                egui::RichText::new(db_text)
-                    .monospace()
-                    .small()
-                    .color(db_color),
-            ),
+        ui.allocate_ui_with_layout(
+            egui::vec2(METER_DB_W, 18.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(db_text)
+                        .monospace()
+                        .size(11.5)
+                        .color(db_color),
+                );
+            },
         );
     });
 }
 
-/// Draws a horizontal capture ring fill gauge (`0%..=100%`) with a target fill marker tick.
+/// Draws a subtle dBFS scale ruler aligned directly underneath [`draw_peak_meter`].
+pub fn draw_meter_scale(ui: &mut egui::Ui) {
+    let p = theme::palette(ui);
+    let bar_w = meter_bar_width(ui.available_width());
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = METER_GAP;
+        ui.add_space(METER_LABEL_W);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 15.0), egui::Sense::hover());
+        let painter = ui.painter();
+        let tick_color = egui::Color32::from_rgba_unmultiplied(
+            p.fg_muted.r(),
+            p.fg_muted.g(),
+            p.fg_muted.b(),
+            100,
+        );
+        let text_color = egui::Color32::from_rgba_unmultiplied(
+            p.fg_muted.r(),
+            p.fg_muted.g(),
+            p.fg_muted.b(),
+            190,
+        );
+        let font = egui::FontId::new(10.0, egui::FontFamily::Monospace);
+
+        let marks: &[(f32, &str, egui::Align2)] = &[
+            (-60.0, "-60", egui::Align2::LEFT_TOP),
+            (-48.0, "-48", egui::Align2::CENTER_TOP),
+            (-24.0, "-24", egui::Align2::CENTER_TOP),
+            (-12.0, "-12", egui::Align2::CENTER_TOP),
+            (-6.0, "-6", egui::Align2::CENTER_TOP),
+            (0.0, "0 dB", egui::Align2::RIGHT_TOP),
+        ];
+
+        let inner_x0 = rect.min.x + 1.5;
+        let inner_w = (rect.width() - 3.0).max(1.0);
+        for &(db, label, align) in marks {
+            let norm = dbfs_to_norm(db);
+            let x = inner_x0 + inner_w * norm;
+            painter.line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.min.y + 3.0)],
+                egui::Stroke::new(1.0, tick_color),
+            );
+            let text_x = if db <= -60.0 {
+                rect.min.x
+            } else if db >= 0.0 {
+                rect.max.x
+            } else {
+                x
+            };
+            painter.text(
+                egui::pos2(text_x, rect.min.y + 3.5),
+                align,
+                label,
+                font.clone(),
+                text_color,
+            );
+        }
+    });
+}
+
+/// Draws a rounded horizontal capture ring fill gauge (`0%..=100%`) with a target fill marker tick.
 pub fn draw_ring_fill_gauge(
     ui: &mut egui::Ui,
     fill_ratio: f32,
@@ -188,34 +313,43 @@ pub fn draw_ring_fill_gauge(
     let target = target_ratio.clamp(0.0, 1.0);
 
     ui.horizontal(|ui| {
-        let bar_w = (ui.available_width() - 62.0).max(100.0);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let label_w = 114.0;
+        let bar_w = (ui.available_width() - label_w - 10.0).max(100.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(bar_w, BAR_HEIGHT), egui::Sense::hover());
 
         let painter = ui.painter_at(rect);
-        let rounding = egui::CornerRadius::same(2);
+        let rounding = egui::CornerRadius::same(5);
         painter.rect_filled(rect, rounding, p.bg_track);
 
-        if active {
-            let inner = rect.shrink(1.0);
-            let bar_color = if fill < 0.04 || fill > 0.92 {
-                p.error
-            } else if (target > 0.0 && fill < target * 0.45) || fill > 0.80 {
-                p.warning
-            } else {
-                p.success
-            };
+        let (health_word, health_color) = if !active {
+            ("idle", p.fg_muted)
+        } else if fill < 0.04 {
+            ("Empty", p.error)
+        } else if fill > 0.92 {
+            ("Full", p.error)
+        } else if target > 0.0 && fill < target * 0.45 {
+            ("Low", p.warning)
+        } else if fill > 0.80 {
+            ("High", p.warning)
+        } else {
+            ("Healthy", p.success)
+        };
 
+        if active {
+            let inner = rect.shrink(1.5);
             if fill > 0.005 {
                 let r = egui::Rect::from_min_max(
                     inner.min,
                     egui::pos2(inner.min.x + inner.width() * fill, inner.max.y),
                 );
-                painter.rect_filled(r, 1, bar_color);
+                painter.rect_filled(r, egui::CornerRadius::same(3), health_color);
             }
 
             if target > 0.01 && target < 0.99 {
                 let x = (inner.min.x + inner.width() * target)
-                    .clamp(inner.min.x + 1.0, inner.max.x - 1.0);
+                    .clamp(inner.min.x + 1.5, inner.max.x - 1.5);
                 painter.line_segment(
                     [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
                     egui::Stroke::new(2.0, p.fg_primary),
@@ -226,42 +360,47 @@ pub fn draw_ring_fill_gauge(
         painter.rect_stroke(
             rect,
             rounding,
-            egui::Stroke::new(1.0, p.border),
+            egui::Stroke::new(1.0, p.border_subtle),
             egui::StrokeKind::Inside,
         );
 
-        if active {
-            let tooltip = if target > 0.01 {
+        let tooltip = if active {
+            if target > 0.01 {
                 format!(
-                    "Capture ring fill: {:.0}% (target {:.0}%)",
+                    "Input buffer fill: {:.0}% (target {:.0}% — {health_word}).\nKeeps separate input and output devices smoothly in sync; staying near the tick mark is healthy.",
                     fill * 100.0,
                     target * 100.0
                 )
             } else {
-                format!("Capture ring fill: {:.0}%", fill * 100.0)
-            };
-            resp.on_hover_text(tooltip);
-        }
+                format!("Input buffer fill: {:.0}% ({health_word}).", fill * 100.0)
+            }
+        } else {
+            "Shows how full the input sync buffer is while playing or recording.".to_string()
+        };
+        resp.on_hover_text(tooltip);
 
         let (label_text, label_color) = if !active {
-            ("idle".to_string(), p.fg_muted)
+            ("Idle".to_string(), p.fg_muted)
         } else {
-            (format!("{:.0}%", fill * 100.0), p.fg_secondary)
+            (format!("{:.0}% ({health_word})", fill * 100.0), health_color)
         };
-        ui.add_sized(
-            [52.0, 16.0],
-            egui::Label::new(
-                egui::RichText::new(label_text)
-                    .monospace()
-                    .small()
-                    .color(label_color),
-            ),
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_w, 18.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(label_text)
+                        .monospace()
+                        .size(11.5)
+                        .color(label_color),
+                );
+            },
         );
     });
 }
 
-/// Draws a stacked horizontal latency breakdown bar (`Engine` + `Buffer` [+ `Drift Ring`])
-/// with a compact color-coded legend underneath.
+/// Draws a stacked horizontal latency breakdown bar (`Engine` + `Buffer` [+ `Sync Buffer`])
+/// paired with crisp KPI tiles underneath.
 pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_input: bool) {
     let p = theme::palette(ui);
 
@@ -295,33 +434,42 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
     };
 
     let bar_w = ui.available_width().max(120.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(bar_w, BAR_HEIGHT), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let rounding = egui::CornerRadius::same(2);
+    let rounding = egui::CornerRadius::same(5);
     painter.rect_filled(rect, rounding, p.bg_track);
 
     if total_ms > 0.001 {
-        let inner = rect.shrink(1.0);
-        let mut x = inner.min.x;
-        let segments = [
+        let inner = rect.shrink(1.5);
+        let active_segments: Vec<(f32, egui::Color32)> = [
             (engine_ms, p.info),
             (buffer_ms, p.accent),
             (drift_ms, p.warning),
-        ];
-        for (ms, color) in segments {
-            if ms <= 0.001 {
-                continue;
-            }
-            let frac = (ms / total_ms).clamp(0.0, 1.0);
-            let seg_w = (inner.width() * frac).max(2.0);
+        ]
+        .into_iter()
+        .filter(|(ms, _)| *ms > 0.001)
+        .collect();
+
+        let seg_gap = 2.0;
+        let total_gaps = seg_gap * active_segments.len().saturating_sub(1) as f32;
+        let usable_w = (inner.width() - total_gaps).max(1.0);
+        let mut x = inner.min.x;
+
+        for (idx, (ms, color)) in active_segments.iter().enumerate() {
+            let frac = (*ms / total_ms).clamp(0.0, 1.0);
+            let seg_w = if idx + 1 == active_segments.len() {
+                (inner.max.x - x).max(2.0)
+            } else {
+                (usable_w * frac).max(3.0)
+            };
             let x_end = (x + seg_w).min(inner.max.x);
             if x_end > x {
                 let seg_rect = egui::Rect::from_min_max(
                     egui::pos2(x, inner.min.y),
                     egui::pos2(x_end, inner.max.y),
                 );
-                painter.rect_filled(seg_rect, 1, color);
-                x = x_end;
+                painter.rect_filled(seg_rect, egui::CornerRadius::same(3), *color);
+                x = x_end + seg_gap;
             }
         }
     }
@@ -329,13 +477,13 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
     painter.rect_stroke(
         rect,
         rounding,
-        egui::Stroke::new(1.0, p.border),
+        egui::Stroke::new(1.0, p.border_subtle),
         egui::StrokeKind::Inside,
     );
 
     let tooltip = if has_input {
         format!(
-            "Round-Trip: {total_ms:.2} ms\nOut Engine: {:.2} ms  |  Out Buffer: {:.2} ms\nIn Engine: {:.2} ms  |  In Buffer: {:.2} ms\nDrift Ring: {:.2} ms",
+            "Total Round-Trip: {total_ms:.2} ms\nOutput — Windows Engine: {:.2} ms  |  Buffer: {:.2} ms\nInput — Windows Engine: {:.2} ms  |  Buffer: {:.2} ms\nSync Buffer: {:.2} ms",
             status.output_engine_latency_ms,
             status.output_buffer_latency_ms,
             status.input_engine_latency_ms,
@@ -344,32 +492,80 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
         )
     } else {
         format!(
-            "Output Total: {total_ms:.2} ms\nWASAPI Engine: {engine_ms:.2} ms\nASIO Buffer: {buffer_ms:.2} ms"
+            "Total Output Latency: {total_ms:.2} ms\nWindows Engine: {engine_ms:.2} ms\nAudio Buffer: {buffer_ms:.2} ms"
         )
     };
     resp.on_hover_text(tooltip);
 
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        draw_legend_item(ui, p.info, &format!("Engine {engine_ms:.2} ms"));
-        draw_legend_item(ui, p.accent, &format!("Buffer {buffer_ms:.2} ms"));
-        if has_input && (drift_ms > 0.001 || status.drift_compensation_active) {
-            draw_legend_item(ui, p.warning, &format!("Drift Ring {drift_ms:.2} ms"));
+    ui.add_space(12.0);
+    let show_drift = has_input && (drift_ms > 0.001 || status.drift_compensation_active);
+    let cols = if show_drift { 4 } else { 3 };
+    let gap = 8.0;
+    let tile_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(96.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        draw_latency_kpi_tile(ui, tile_w, Some(p.info), "ENGINE", engine_ms, p.fg_primary);
+        draw_latency_kpi_tile(ui, tile_w, Some(p.accent), "BUFFER", buffer_ms, p.fg_primary);
+        if show_drift {
+            draw_latency_kpi_tile(
+                ui,
+                tile_w,
+                Some(p.warning),
+                "SYNC RING",
+                drift_ms,
+                p.fg_primary,
+            );
         }
-        ui.weak(format!("(Total {total_ms:.2} ms)"));
+        draw_latency_kpi_tile(
+            ui,
+            tile_w,
+            None,
+            if has_input { "ROUND-TRIP" } else { "TOTAL" },
+            total_ms,
+            p.accent,
+        );
     });
 }
 
-fn draw_legend_item(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+fn draw_latency_kpi_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    swatch: Option<egui::Color32>,
+    label: &str,
+    ms: f32,
+    value_color: egui::Color32,
+) {
     let p = theme::palette(ui);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(dot, egui::CornerRadius::same(2), color);
-        ui.label(egui::RichText::new(text).small().color(p.fg_secondary));
-    });
+    let inner_w = (width - 24.0).max(60.0);
+    egui::Frame::new()
+        .fill(p.bg_elevated)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(theme::ROUND_MD)
+        .inner_margin(egui::Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if let Some(color) = swatch {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(dot, egui::CornerRadius::same(2), color);
+                    }
+                    ui.label(theme::semibold(label).size(10.5).color(p.fg_muted));
+                });
+                ui.label(
+                    egui::RichText::new(format!("{ms:.2} ms"))
+                        .monospace()
+                        .size(13.5)
+                        .color(value_color),
+                );
+            });
+        });
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ferric_common::config::{config_path, load_config, save_config};
+use ferric_common::config::{load_config, save_config};
 use ferric_common::{
     DriverConfig, DriverStatus, EndpointInfo, IpcClient, IpcResponse, TelemetrySample,
     enumerate_endpoints,
@@ -228,7 +228,7 @@ fn worker_main(
                                 })
                                 .unwrap_or(true);
                             let result = if driver_preserved {
-                                Ok("Applied to active driver and saved configuration.".to_string())
+                                Ok("Settings applied and saved.".to_string())
                             } else {
                                 // An older ferric_audio.dll in the host dropped newer fields when
                                 // saving; rewrite config.toml from the panel so profiles aren't lost.
@@ -251,7 +251,7 @@ fn worker_main(
                                 &event_tx,
                                 &ctx,
                                 PanelEvent::ApplyResult(Err(format!(
-                                    "Driver rejected configuration: {err}"
+                                    "Driver couldn't apply settings: {err}"
                                 ))),
                             );
                             // Check if the pipe broke vs logical error.
@@ -265,15 +265,15 @@ fn worker_main(
                         Ok(()) => emit(
                             &event_tx,
                             &ctx,
-                            PanelEvent::ApplyResult(Ok(format!(
-                                "Saved to {} (takes effect on next DAW launch).",
-                                config_path().display()
-                            ))),
+                            PanelEvent::ApplyResult(Ok(
+                                "Settings saved — changes apply the next time an audio app loads Ferric Audio."
+                                    .to_string(),
+                            )),
                         ),
                         Err(err) => emit(
                             &event_tx,
                             &ctx,
-                            PanelEvent::ApplyResult(Err(format!("Failed to save config: {err}"))),
+                            PanelEvent::ApplyResult(Err(format!("Failed to save settings: {err}"))),
                         ),
                     }
                 }
@@ -294,7 +294,7 @@ fn worker_main(
                                     &event_tx,
                                     &ctx,
                                     PanelEvent::ApplyResult(Err(format!(
-                                        "Could not reset xruns (driver DLL may need rebuild): {err}"
+                                        "Could not reset dropouts (driver DLL may need rebuild): {err}"
                                     ))),
                                 );
                             }

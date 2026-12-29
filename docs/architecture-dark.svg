@@ -176,13 +176,13 @@
   <text x="313" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Audio Tab</text>
   <text x="313" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Mode · Devices · Buffer</text>
   <text x="313" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Host Profiles · Advisor</text>
-  <text x="313" y="422" class="sans" font-size="10" fill="#82828e">Engine Tuning</text>
+  <text x="313" y="422" class="sans" font-size="10" fill="#82828e">Advanced Settings</text>
 
   <!-- Diagnostics Tab -->
   <rect x="486" y="354" width="174" height="80" rx="8" fill="#2a2a32" stroke="#383845"/>
   <text x="499" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Diagnostics Tab</text>
   <text x="499" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Latency Breakdown</text>
-  <text x="499" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Clock Drift · Ring · Xruns</text>
+  <text x="499" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Drift · Buffer · Dropouts</text>
   <text x="499" y="422" class="sans" font-size="10" font-weight="600" fill="#e6ac3c">440 Hz Test Tone</text>
 
   <!-- Cross-Boundary Connections -->

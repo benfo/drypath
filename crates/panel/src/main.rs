@@ -2,6 +2,7 @@
 
 mod advisor;
 mod backend;
+mod icon;
 mod meters;
 mod test_tone;
 mod theme;
@@ -12,21 +13,84 @@ use eframe::egui;
 use ferric_common::config::{config_path, load_config};
 use ferric_common::constants::SUPPORTED_SAMPLE_RATES;
 use ferric_common::{
-    AudioMode, DRIVER_NAME, DriverConfig, DriverStatus, EndpointDirection, EndpointInfo,
+    AudioMode, DriverConfig, DriverStatus, EndpointDirection, EndpointInfo,
     ExclusiveFallbackReason, HostProfileOverride, InputSource, LOOPBACK_DEFAULT_ID,
     PANEL_WINDOW_TITLE, SampleType, TelemetrySample, format_loopback_input_id, parse_input_source,
 };
 
 use crate::advisor::{
-    AdviceSeverity, evaluate_latency_advice, evaluate_loopback_hint, open_windows_sound_settings,
+    AdviceSeverity, evaluate_latency_advice, evaluate_loopback_hint, open_config_folder,
+    open_windows_sound_settings,
 };
 use crate::backend::{PanelBackend, PanelCommand, PanelEvent};
 use crate::meters::{
-    MeterState, draw_latency_breakdown_bar, draw_peak_meter, draw_ring_fill_gauge,
+    MeterState, draw_latency_breakdown_bar, draw_meter_scale, draw_peak_meter,
+    draw_ring_fill_gauge,
 };
 use crate::test_tone::{TestToneChannel, TestTonePlayer, TestToneSettings};
 
 const BUFFER_PRESETS: &[u32] = &[32, 48, 64, 96, 128, 192, 256, 384, 512, 1024];
+
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [680.0, 680.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 480.0];
+
+const LABEL_COL_W: f32 = 132.0;
+const GRID_COL_GAP: f32 = 16.0;
+const GRID_ROW_GAP: f32 = 14.0;
+const SECTION_GAP: f32 = 14.0;
+
+const OFFLINE_STATUS_MSG: &str = "No audio app connected — saved settings apply on next launch.";
+
+const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads Ferric Audio.";
+const HELP_AUDIO_MODE: &str = "Shared lets other Windows apps play sound at the same time. Exclusive gives your audio app direct access for the lowest latency, muting other apps while active.";
+const HELP_INPUT_DEVICE: &str = "Choose a microphone or audio interface to record, or pick Desktop Audio (Loopback) to capture sound playing from other Windows apps.";
+const HELP_BUFFER_SIZE: &str = "Smaller buffers reduce audio delay (latency), but too small can cause clicks or crackles. Increase Buffer Size if you hear dropouts.";
+const HELP_DROPOUTS: &str = "Audio dropouts (also called xruns) happen when your PC misses an audio deadline, causing clicks or crackles. Increase Buffer Size if this rises.";
+const HELP_SAMPLE_RATE: &str = "Audio samples per second. 48000 Hz is standard for Windows and video; 44100 Hz is standard for music/CDs. In Shared Mode, Windows chooses the sample rate.";
+const HELP_SAMPLE_FORMAT: &str = "Bit depth sent between your audio app and the driver. 32-bit Float is recommended for most modern DAWs.";
+const HELP_EXCLUSIVE_FALLBACK: &str = "If another app holds the device or Windows blocks Exclusive Mode, automatically switch to Shared Mode instead of failing.";
+const HELP_EXCLUSIVE_AUTO_RELEASE: &str = "Frees your audio device when playback stops or goes silent so browsers, games, and other Windows apps can play sound again.";
+const HELP_DRIFT_COMP: &str = "Smoothly compensates for tiny clock-speed differences when your input and output are separate hardware devices, preventing crackles.";
+const HELP_LATENCY_BREAKDOWN: &str = "Shows where your total audio delay comes from: Windows Engine overhead, your Buffer Size, and the input Sync Buffer. Lowering Buffer Size or using Exclusive Mode reduces delay.";
+const HELP_CLOCK_DRIFT: &str = "Speed difference between separate input and output device clocks, in parts per million (ppm). Within ±250 ppm is normal and corrected automatically.";
+const HELP_INPUT_BUFFER: &str = "Shows how full the sync buffer between your input and output devices is. Staying near the vertical target mark is healthy; hitting Empty or Full causes dropouts.";
+
+fn format_sample_type(st: SampleType) -> &'static str {
+    match st {
+        SampleType::Float32 => "32-bit Float",
+        SampleType::Int24 => "24-bit",
+        SampleType::Int16 => "16-bit",
+    }
+}
+
+fn format_endpoint_label(ep: &EndpointInfo) -> String {
+    if ep.is_default {
+        format!("{} · Default", ep.name)
+    } else {
+        ep.name.clone()
+    }
+}
+
+fn format_endpoint_tooltip(ep: &EndpointInfo) -> String {
+    let mut parts = vec![ep.name.clone()];
+    let mut details = vec![format!("{} ch", ep.channels)];
+    if let Some(rate) = ep.sample_rate {
+        details.push(format!("{rate} Hz"));
+    }
+    if let (Some(min_p), Some(max_p)) = (ep.min_period_frames, ep.max_period_frames) {
+        if min_p == max_p {
+            details.push(format!("Shared min: {min_p} frames"));
+        } else {
+            details.push(format!("Shared buffer: {min_p}–{max_p} frames"));
+        }
+    }
+    parts.push(details.join(" · "));
+    parts.join("\n")
+}
+
+fn frames_to_ms(frames: u32, sample_rate: u32) -> f32 {
+    (frames as f32) * 1000.0 / (sample_rate.max(1) as f32)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
@@ -37,8 +101,9 @@ enum PanelTab {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([600.0, 560.0])
-            .with_min_inner_size([500.0, 380.0])
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE)
+            .with_icon(icon::window_icon())
             .with_title(PANEL_WINDOW_TITLE),
         ..Default::default()
     };
@@ -59,7 +124,7 @@ struct FerricPanelApp {
     editing_profile: Option<String>,
     /// Effective settings currently shown in the UI controls for `editing_profile`.
     editor: DriverConfig,
-    /// Whether the inline "New Profile" input row is expanded inside the Profile bar.
+    /// Whether the inline "New Profile" input row is expanded inside the Profile strip.
     adding_profile: bool,
     /// Profile key currently awaiting inline delete confirmation (`Remove` -> `Confirm / Cancel`).
     confirm_delete_profile: Option<String>,
@@ -99,7 +164,7 @@ impl FerricPanelApp {
             meter_out: MeterState::default(),
             test_tone: TestTonePlayer::new(),
             test_tone_error: None,
-            status_message: format!("Config: {}", config_path().display()),
+            status_message: OFFLINE_STATUS_MSG.to_string(),
             status_is_error: false,
             dirty: false,
             tuning_default_open: false,
@@ -214,14 +279,13 @@ impl FerricPanelApp {
                             .0;
                     }
                     self.devices = devices;
-                    self.status_message = format!("Connected to {host} via Named Pipe IPC.");
+                    self.status_message = format!("Connected to {host}.");
                     self.status_is_error = false;
                 }
                 PanelEvent::Disconnected => {
                     self.status = None;
                     self.telemetry = TelemetrySample::default();
-                    self.status_message =
-                        format!("Driver offline — editing {}", config_path().display());
+                    self.status_message = OFFLINE_STATUS_MSG.to_string();
                     self.status_is_error = false;
                 }
                 PanelEvent::StatusUpdated(status) => self.status = Some(status),
@@ -320,21 +384,96 @@ impl FerricPanelApp {
         }
     }
 
+    fn render_top_bar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let header_frame = egui::Frame::new()
+            .fill(p.bg_chrome)
+            .inner_margin(egui::Margin::symmetric(20, 12));
+
+        egui::Panel::top("ferric_header")
+            .frame(header_frame)
+            .resizable(false)
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::segmented(
+                        ui,
+                        &mut self.active_tab,
+                        &[
+                            (PanelTab::Audio, "Audio"),
+                            (PanelTab::Diagnostics, "Diagnostics"),
+                        ],
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(status) = &self.status {
+                            let host = status.active_host.as_deref().unwrap_or("Audio App");
+                            let (text, color, tip) = if status.exclusive_released_for_idle {
+                                (
+                                    format!("Standby · {host}"),
+                                    p.warning,
+                                    "Exclusive access is temporarily paused while idle so other Windows apps can play sound.",
+                                )
+                            } else if status.fallback_reason.is_some() {
+                                (
+                                    format!("Fallback · {host}"),
+                                    p.warning,
+                                    "Fell back to Shared Mode — see the notice below Setup for details.",
+                                )
+                            } else if status.streaming {
+                                (
+                                    format!("Streaming · {host}"),
+                                    p.success,
+                                    "Actively playing or recording audio.",
+                                )
+                            } else {
+                                (
+                                    format!("Connected · {host}"),
+                                    p.info,
+                                    "Connected to this audio app and ready to play.",
+                                )
+                            };
+                            theme::status_pill(ui, &text, color, Some(tip));
+                        } else {
+                            theme::status_pill(
+                                ui,
+                                "Offline",
+                                p.fg_muted,
+                                Some("Waiting for a music app or DAW to select Ferric Audio."),
+                            );
+                        }
+
+                        if self.test_tone.is_running() && self.active_tab != PanelTab::Diagnostics {
+                            theme::status_pill(
+                                ui,
+                                "Tone",
+                                p.success,
+                                Some("The built-in 440 Hz test tone is playing from Diagnostics."),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
     fn render_footer(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         let footer_frame = egui::Frame::new()
-            .fill(p.bg_card)
-            .inner_margin(egui::Margin::symmetric(14, 10));
+            .fill(p.bg_chrome)
+            .inner_margin(egui::Margin::symmetric(20, 12));
 
         egui::Panel::bottom("ferric_footer")
             .frame(footer_frame)
             .resizable(false)
             .show_separator_line(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // Place actions on the right first so they never shrink or clip, leaving the
+                // remaining space on the left for the cleanly truncated status message.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+
                     let apply_label = if self.status.is_some() {
                         "Apply & Save"
                     } else {
-                        "Save Configuration"
+                        "Save Settings"
                     };
                     if theme::primary_button(ui, self.dirty, apply_label).clicked() {
                         self.commit_editor_to_stored();
@@ -347,77 +486,219 @@ impl FerricPanelApp {
                     } else {
                         "Reset Defaults"
                     };
-                    if ui.button(reset_label).clicked() {
+                    if theme::secondary_button(ui, reset_label).clicked() {
                         if let Some(key) = self.editing_profile.clone() {
                             self.editor = self.stored_config.global_only();
                             self.stored_config
                                 .host_profiles
                                 .insert(key.clone(), HostProfileOverride::default());
                             self.status_message =
-                                format!("Profile '{key}' reset to Global Defaults (unsaved)");
+                                format!("Profile '{key}' reset to Global Defaults (unsaved).");
                         } else {
                             self.editor = DriverConfig::default();
-                            self.status_message = "Global defaults restored (unsaved)".to_string();
+                            self.status_message = "Global defaults restored (unsaved).".to_string();
                         }
                         self.dirty = true;
                         self.status_is_error = false;
                     }
-                });
 
-                ui.add_space(4.0);
-                let msg_color = if self.status_is_error {
-                    p.error
-                } else {
-                    p.fg_muted
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&self.status_message)
-                            .small()
-                            .color(msg_color),
-                    )
-                    .wrap(),
-                );
+                    let status_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(status_w, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(status_w);
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if self.dirty {
+                                let (dot, resp) = ui
+                                    .allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, p.accent);
+                                resp.on_hover_text("Unsaved changes");
+                            }
+                            let msg_color = if self.status_is_error {
+                                p.error
+                            } else if self.dirty {
+                                p.fg_secondary
+                            } else {
+                                p.fg_muted
+                            };
+                            let display_msg = if self.dirty
+                                && !self.status_is_error
+                                && self.status_message == OFFLINE_STATUS_MSG
+                            {
+                                "Unsaved changes"
+                            } else {
+                                self.status_message.as_str()
+                            };
+                            let hover_tip = format!(
+                                "{}\nSettings file: {}",
+                                self.status_message,
+                                config_path().display()
+                            );
+                            let label_w = ui.available_width().max(24.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(label_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(display_msg)
+                                            .size(12.0)
+                                            .color(msg_color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(hover_tip);
+                            });
+                        },
+                    );
+                });
             });
     }
 
-    fn render_header(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        ui.horizontal(|ui| {
-            ui.heading(DRIVER_NAME);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(status) = &self.status {
-                    let host = status.active_host.as_deref().unwrap_or("ASIO Host");
-                    let (text, color) = if status.exclusive_released_for_idle {
-                        (format!("Standby • {host}"), p.warning)
-                    } else if status.fallback_reason.is_some() {
-                        (format!("Fallback • {host}"), p.warning)
-                    } else if status.streaming {
-                        (format!("Streaming • {host}"), p.success)
+    fn render_profile_strip(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let connected_host = self.status.as_ref().and_then(|s| s.active_host.clone());
+        let has_profiles = !self.stored_config.host_profiles.is_empty();
+        let host_has_profile = connected_host
+            .as_deref()
+            .is_some_and(|h| self.stored_config.find_host_profile(h).is_some());
+
+        egui::Frame::new()
+            .fill(p.bg_card)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .corner_radius(theme::ROUND_LG)
+            .inner_margin(egui::Margin::symmetric(16, 11))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(theme::semibold("Profile").size(12.5).color(p.fg_muted));
+                        theme::help_badge(ui, HELP_PROFILE);
+                    });
+
+                    if has_profiles {
+                        let selected_label = self
+                            .editing_profile
+                            .as_deref()
+                            .unwrap_or("Global Defaults")
+                            .to_string();
+                        let mut next_scope = self.editing_profile.clone();
+                        let profile_keys: Vec<String> =
+                            self.stored_config.host_profiles.keys().cloned().collect();
+
+                        egui::ComboBox::from_id_salt("profile_scope_selector")
+                            .width(195.0)
+                            .truncate()
+                            .selected_text(&selected_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut next_scope, None, "Global Defaults");
+                                for key in &profile_keys {
+                                    let active_tag = connected_host
+                                        .as_deref()
+                                        .is_some_and(|h| h.eq_ignore_ascii_case(key));
+                                    let label = if active_tag {
+                                        format!("{key} (Active)")
+                                    } else {
+                                        key.clone()
+                                    };
+                                    ui.selectable_value(&mut next_scope, Some(key.clone()), label);
+                                }
+                            })
+                            .response
+                            .on_hover_text(&selected_label);
+
+                        if next_scope != self.editing_profile {
+                            self.select_profile_scope(next_scope);
+                        }
                     } else {
-                        (format!("Connected • {host}"), p.info)
-                    };
-                    theme::status_indicator(ui, &text, color);
-                } else {
-                    theme::status_indicator(ui, "Offline", p.fg_muted);
+                        egui::Frame::new()
+                            .fill(p.bg_elevated)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(theme::ROUND_SM)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    theme::semibold("Global Defaults")
+                                        .size(12.5)
+                                        .color(p.fg_secondary),
+                                );
+                            });
+                    }
+
+                    if let Some(current_key) = self.editing_profile.clone() {
+                        let confirming = self
+                            .confirm_delete_profile
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(&current_key));
+                        if confirming {
+                            ui.label(theme::semibold("Delete?").size(12.5).color(p.error));
+                            if ui
+                                .add(egui::Button::new(
+                                    theme::semibold("Confirm").size(12.5).color(p.error),
+                                ))
+                                .clicked()
+                            {
+                                self.delete_profile(&current_key);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_delete_profile = None;
+                            }
+                        } else if ui.button("Remove").clicked() {
+                            self.adding_profile = false;
+                            self.confirm_delete_profile = Some(current_key);
+                        }
+                    } else if let Some(host) = &connected_host
+                        && !host_has_profile
+                        && ui
+                            .button(format!("+ {host}"))
+                            .on_hover_text(format!("Create dedicated audio profile for {host}"))
+                            .clicked()
+                    {
+                        self.create_or_select_profile(host);
+                    }
+
+                    if !self.adding_profile
+                        && self.confirm_delete_profile.is_none()
+                        && ui
+                            .button("+ New")
+                            .on_hover_text(
+                                "Create a per-app profile (e.g. FL64.exe, reaper.exe)",
+                            )
+                            .clicked()
+                    {
+                        self.adding_profile = true;
+                    }
+                });
+
+                if self.adding_profile {
+                    ui.add_space(10.0);
+                    let content_w = ui.available_width();
+                    ui.horizontal_wrapped(|ui| {
+                        let text_w = (content_w - 160.0).clamp(150.0, 280.0);
+                        let text_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.new_profile_name)
+                                .desired_width(text_w)
+                                .hint_text("App executable (e.g. reaper.exe)"),
+                        );
+                        let can_add = !self.new_profile_name.trim().is_empty();
+                        let enter_pressed = text_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_enabled(can_add, egui::Button::new("Create"))
+                            .clicked()
+                            || (can_add && enter_pressed)
+                        {
+                            let name = std::mem::take(&mut self.new_profile_name);
+                            self.adding_profile = false;
+                            self.create_or_select_profile(&name);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.new_profile_name.clear();
+                            self.adding_profile = false;
+                        }
+                    });
                 }
             });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            theme::segmented(
-                ui,
-                &mut self.active_tab,
-                &[
-                    (PanelTab::Audio, "Audio"),
-                    (PanelTab::Diagnostics, "Diagnostics"),
-                ],
-            );
-            if self.test_tone.is_running() && self.active_tab != PanelTab::Diagnostics {
-                ui.add_space(4.0);
-                theme::status_indicator(ui, "Test tone active", p.success);
-            }
-        });
     }
 
     fn render_telemetry_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
@@ -428,251 +709,187 @@ impl FerricPanelApp {
                 .is_some_and(|s| s.input_latency_ms > 0.0);
 
         theme::section(ui, "Live Status", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(status) = &self.status {
-                    let mode_str = match status.negotiated_mode {
-                        AudioMode::Shared => "Shared",
-                        AudioMode::Exclusive => "Exclusive",
-                    };
-                    ui.weak("Mode:");
-                    if status.fallback_reason.is_some() {
-                        ui.colored_label(
-                            p.warning,
-                            egui::RichText::new(format!("{mode_str} (fallback)")).strong(),
+            if let Some(status) = self.status.clone() {
+                let gap = 10.0;
+                let tile_w = ((ui.available_width() - gap * 2.0) / 3.0).max(116.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+
+                    // KPI 1: Negotiated Mode
+                    theme::kpi_tile(ui, tile_w, "MODE", |ui| {
+                        let mode_str = match status.negotiated_mode {
+                            AudioMode::Shared => "Shared",
+                            AudioMode::Exclusive => "Exclusive",
+                        };
+                        if status.fallback_reason.is_some() {
+                            ui.label(
+                                theme::semibold(format!("{mode_str} (Fallback)"))
+                                    .size(14.0)
+                                    .color(p.warning),
+                            );
+                        } else {
+                            ui.label(theme::semibold(mode_str).size(14.0).color(p.fg_primary));
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} Hz", status.sample_rate))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.fg_muted),
                         );
-                    } else {
-                        ui.strong(mode_str);
-                    }
-                    ui.weak("·");
+                    });
 
-                    if has_input {
+                    // KPI 2: Latency / Round-Trip
+                    let (lat_title, lat_val, lat_sub) = if has_input {
                         let rt_ms = status.input_latency_ms + status.output_latency_ms;
-                        ui.weak("In:");
-                        ui.strong(format!("{:.2} ms", status.input_latency_ms));
-                        ui.weak("·");
-
-                        ui.weak("Out:");
-                        ui.strong(format!("{:.2} ms", status.output_latency_ms));
-                        ui.weak("·");
-
-                        ui.weak("RT:");
-                        ui.strong(format!("{rt_ms:.2} ms"));
-                        ui.weak("·");
-                    } else {
-                        ui.weak("Out:");
-                        ui.strong(format!("{:.2} ms", status.output_latency_ms));
-                        ui.weak("·");
-                    }
-
-                    ui.weak("Xruns:");
-                    let xrun_color = if status.xruns == 0 {
-                        p.success
-                    } else {
-                        p.error
-                    };
-                    ui.colored_label(
-                        xrun_color,
-                        egui::RichText::new(status.xruns.to_string()).strong(),
-                    );
-                    if status.xruns > 0
-                        && ui
-                            .small_button("Reset")
-                            .on_hover_text("Reset driver xrun counter to 0")
-                            .clicked()
-                    {
-                        self.backend.send(PanelCommand::ResetXruns);
-                    }
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                "Activates automatically when an ASIO host loads Ferric Audio.",
-                            )
-                            .color(p.fg_muted),
+                        (
+                            "ROUND-TRIP",
+                            format!("{rt_ms:.2} ms"),
+                            format!(
+                                "In {:.1} · Out {:.1}",
+                                status.input_latency_ms, status.output_latency_ms
+                            ),
                         )
-                        .wrap(),
-                    );
-                }
-            });
+                    } else {
+                        (
+                            "OUTPUT LATENCY",
+                            format!("{:.2} ms", status.output_latency_ms),
+                            format!("{} frames", status.actual_period_frames),
+                        )
+                    };
+                    theme::kpi_tile(ui, tile_w, lat_title, |ui| {
+                        ui.label(
+                            egui::RichText::new(lat_val)
+                                .monospace()
+                                .size(14.0)
+                                .color(p.fg_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(lat_sub)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.fg_muted),
+                        );
+                    });
 
-            ui.add_space(8.0);
+                    // KPI 3: Dropouts
+                    theme::kpi_tile(ui, tile_w, "DROPOUTS", |ui| {
+                        let xrun_color = if status.xruns == 0 {
+                            p.success
+                        } else {
+                            p.error
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new(status.xruns.to_string())
+                                    .monospace()
+                                    .size(14.0)
+                                    .color(xrun_color),
+                            );
+                            theme::help_badge(ui, HELP_DROPOUTS);
+                            if status.xruns > 0
+                                && ui
+                                    .small_button("Reset")
+                                    .on_hover_text("Reset dropout counter to 0")
+                                    .clicked()
+                            {
+                                self.backend.send(PanelCommand::ResetXruns);
+                            }
+                        });
+                        let sub = if status.xruns == 0 {
+                            "Clean stream"
+                        } else {
+                            "Raise buffer size"
+                        };
+                        ui.label(egui::RichText::new(sub).size(11.0).color(p.fg_muted));
+                    });
+                });
+            } else {
+                egui::Frame::new()
+                    .fill(p.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(theme::ROUND_MD)
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Waiting for a music app or DAW to select Ferric Audio.",
+                                )
+                                .size(13.0)
+                                .color(p.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
+            ui.add_space(14.0);
             let connected = self.status.is_some();
             let out_active = connected || self.test_tone.is_running();
             draw_peak_meter(ui, "Out", &self.meter_out, out_active);
             if has_input {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 draw_peak_meter(ui, "In", &self.meter_in, connected);
             }
+            ui.add_space(4.0);
+            draw_meter_scale(ui);
         });
-    }
-
-    fn render_profile_bar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let connected_host = self.status.as_ref().and_then(|s| s.active_host.clone());
-        let has_profiles = !self.stored_config.host_profiles.is_empty();
-        let host_has_profile = connected_host
-            .as_deref()
-            .is_some_and(|h| self.stored_config.find_host_profile(h).is_some());
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Profile").small().color(p.fg_muted));
-
-            if has_profiles {
-                let selected_label = self
-                    .editing_profile
-                    .as_deref()
-                    .unwrap_or("Global Defaults")
-                    .to_string();
-                let mut next_scope = self.editing_profile.clone();
-                let profile_keys: Vec<String> =
-                    self.stored_config.host_profiles.keys().cloned().collect();
-
-                egui::ComboBox::from_id_salt("profile_scope_selector")
-                    .width(180.0)
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut next_scope, None, "Global Defaults");
-                        for key in &profile_keys {
-                            let active_tag = connected_host
-                                .as_deref()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(key));
-                            let label = if active_tag {
-                                format!("{key} (Active)")
-                            } else {
-                                key.clone()
-                            };
-                            ui.selectable_value(&mut next_scope, Some(key.clone()), label);
-                        }
-                    });
-
-                if next_scope != self.editing_profile {
-                    self.select_profile_scope(next_scope);
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new("Global Defaults")
-                        .small()
-                        .strong()
-                        .color(p.fg_secondary),
-                );
-            }
-
-            if let Some(current_key) = self.editing_profile.clone() {
-                let confirming = self
-                    .confirm_delete_profile
-                    .as_deref()
-                    .is_some_and(|k| k.eq_ignore_ascii_case(&current_key));
-                if confirming {
-                    ui.label(
-                        egui::RichText::new("Delete?")
-                            .small()
-                            .strong()
-                            .color(p.error),
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Confirm").small().color(p.error),
-                            )
-                            .small(),
-                        )
-                        .clicked()
-                    {
-                        self.delete_profile(&current_key);
-                    }
-                    if ui.small_button("Cancel").clicked() {
-                        self.confirm_delete_profile = None;
-                    }
-                } else if ui.small_button("Remove").clicked() {
-                    self.adding_profile = false;
-                    self.confirm_delete_profile = Some(current_key);
-                }
-            } else if let Some(host) = &connected_host
-                && !host_has_profile
-                && ui
-                    .small_button(format!("+ {host}"))
-                    .on_hover_text(format!("Create dedicated audio profile for {host}"))
-                    .clicked()
-            {
-                self.create_or_select_profile(host);
-            }
-
-            if !self.adding_profile
-                && self.confirm_delete_profile.is_none()
-                && ui
-                    .small_button("+ New")
-                    .on_hover_text("Create a per-app profile (e.g. FL64.exe, reaper.exe)")
-                    .clicked()
-            {
-                self.adding_profile = true;
-            }
-        });
-
-        if self.adding_profile {
-            ui.add_space(6.0);
-            let content_w = ui.available_width();
-            ui.horizontal_wrapped(|ui| {
-                let text_w = (content_w - 132.0).clamp(140.0, 240.0);
-                let text_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_profile_name)
-                        .desired_width(text_w)
-                        .hint_text("App executable (e.g. reaper.exe)"),
-                );
-                let can_add = !self.new_profile_name.trim().is_empty();
-                let enter_pressed =
-                    text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui
-                    .add_enabled(can_add, egui::Button::new("Create").small())
-                    .clicked()
-                    || (can_add && enter_pressed)
-                {
-                    let name = std::mem::take(&mut self.new_profile_name);
-                    self.adding_profile = false;
-                    self.create_or_select_profile(&name);
-                }
-                if ui.small_button("Cancel").clicked() {
-                    self.new_profile_name.clear();
-                    self.adding_profile = false;
-                }
-            });
-        }
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
     }
 
     fn render_configuration_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        theme::section(ui, "Setup", |ui| {
-            self.render_profile_bar(ui, p);
+        let scope_status = self.status_matches_editing_scope().cloned();
 
-            let scope_status = self.status_matches_editing_scope().cloned();
+        theme::section(ui, "Setup", |ui| {
             let content_w = ui.available_width();
-            const LABEL_COL_W: f32 = 96.0;
-            const GRID_COL_GAP: f32 = 12.0;
-            const REFRESH_BTN_W: f32 = 68.0;
-            let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(180.0);
-            let output_combo_w = (ctrl_w - REFRESH_BTN_W - 8.0).max(140.0);
+            const REFRESH_BTN_W: f32 = 82.0;
+            let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
+            let output_combo_w = (ctrl_w - REFRESH_BTN_W - 10.0).max(150.0);
 
             egui::Grid::new("ferric_settings_grid")
                 .num_columns(2)
                 .min_col_width(LABEL_COL_W)
-                .spacing([GRID_COL_GAP, 8.0])
+                .spacing([GRID_COL_GAP, GRID_ROW_GAP])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("WASAPI Mode").color(p.fg_secondary));
-                    if theme::segmented(
-                        ui,
-                        &mut self.editor.mode,
-                        &[
-                            (AudioMode::Shared, "Shared (IAudioClient3)"),
-                            (AudioMode::Exclusive, "Exclusive (Bit-Perfect)"),
-                        ],
-                    ) {
-                        self.dirty = true;
-                    }
+                    // Row 1: Audio Mode (concise toggle + subtle 1-line explanation underneath)
+                    theme::label_with_help(ui, "Audio Mode", HELP_AUDIO_MODE);
+                    ui.allocate_ui(egui::vec2(ctrl_w, 0.0), |ui| {
+                        ui.set_max_width(ctrl_w);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            if theme::segmented(
+                                ui,
+                                &mut self.editor.mode,
+                                &[
+                                    (AudioMode::Shared, "Shared"),
+                                    (AudioMode::Exclusive, "Exclusive"),
+                                ],
+                            ) {
+                                self.dirty = true;
+                            }
+                            let mode_desc = match self.editor.mode {
+                                AudioMode::Shared => {
+                                    "Multi-app audio — other Windows apps keep playing."
+                                }
+                                AudioMode::Exclusive => {
+                                    "Lowest latency — direct hardware access while active."
+                                }
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(mode_desc).size(12.0).color(p.fg_muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
                     ui.end_row();
 
                     let row_h = ui.spacing().interact_size.y;
 
+                    // Row 2: Output Device + Refresh
                     ui.label(egui::RichText::new("Output Device").color(p.fg_secondary));
                     ui.allocate_ui_with_layout(
                         egui::vec2(ctrl_w, row_h),
@@ -682,6 +899,10 @@ impl FerricPanelApp {
                                 EndpointDirection::Output,
                                 self.editor.output_device_id.as_deref(),
                             );
+                            let out_hover = self
+                                .selected_output_endpoint()
+                                .map(format_endpoint_tooltip)
+                                .unwrap_or_else(|| out_label.clone());
                             ui.allocate_ui(egui::vec2(output_combo_w, row_h), |ui| {
                                 ui.set_max_width(output_combo_w);
                                 egui::ComboBox::from_id_salt("output_device")
@@ -694,6 +915,9 @@ impl FerricPanelApp {
                                                 &mut self.editor.output_device_id,
                                                 None,
                                                 "System Default",
+                                            )
+                                            .on_hover_text(
+                                                "Automatically follows your current Windows default playback device.",
                                             )
                                             .changed()
                                         {
@@ -710,6 +934,7 @@ impl FerricPanelApp {
                                                     Some(ep.id.clone()),
                                                     format_endpoint_label(ep),
                                                 )
+                                                .on_hover_text(format_endpoint_tooltip(ep))
                                                 .changed()
                                             {
                                                 self.dirty = true;
@@ -717,16 +942,20 @@ impl FerricPanelApp {
                                         }
                                     })
                                     .response
-                                    .on_hover_text(&out_label);
+                                    .on_hover_text(out_hover);
                             });
-                            if ui.button("Refresh").clicked() {
+                            if ui
+                                .add_sized([REFRESH_BTN_W, row_h], egui::Button::new("Refresh"))
+                                .clicked()
+                            {
                                 self.backend.send(PanelCommand::RefreshDevices);
                             }
                         },
                     );
                     ui.end_row();
 
-                    ui.label(egui::RichText::new("Input Device").color(p.fg_secondary));
+                    // Row 3: Input Device
+                    theme::label_with_help(ui, "Input Device", HELP_INPUT_DEVICE);
                     let in_label = self.selected_device_label(
                         EndpointDirection::Input,
                         self.editor.input_device_id.as_deref(),
@@ -756,9 +985,8 @@ impl FerricPanelApp {
                                 if has_capture_devs {
                                     ui.separator();
                                     ui.label(
-                                        egui::RichText::new("Capture Devices")
-                                            .small()
-                                            .strong()
+                                        theme::semibold("Microphones & Line Inputs")
+                                            .size(11.5)
                                             .color(p.fg_muted),
                                     );
                                     for ep in self
@@ -772,6 +1000,7 @@ impl FerricPanelApp {
                                                 Some(ep.id.clone()),
                                                 format_endpoint_label(ep),
                                             )
+                                            .on_hover_text(format_endpoint_tooltip(ep))
                                             .changed()
                                         {
                                             self.dirty = true;
@@ -781,9 +1010,8 @@ impl FerricPanelApp {
 
                                 ui.separator();
                                 ui.label(
-                                    egui::RichText::new("Desktop Audio (Loopback)")
-                                        .small()
-                                        .strong()
+                                    theme::semibold("Desktop Audio (Loopback)")
+                                        .size(11.5)
                                         .color(p.fg_muted),
                                 );
                                 if ui
@@ -791,6 +1019,9 @@ impl FerricPanelApp {
                                         &mut self.editor.input_device_id,
                                         Some(LOOPBACK_DEFAULT_ID.to_string()),
                                         "System Default Playback (Loopback)",
+                                    )
+                                    .on_hover_text(
+                                        "Records Windows audio playing through your default speakers or headphones.",
                                     )
                                     .changed()
                                 {
@@ -809,6 +1040,11 @@ impl FerricPanelApp {
                                             Some(lb_id),
                                             lb_label,
                                         )
+                                        .on_hover_text(format!(
+                                            "Records Windows audio playing through {}.\n{}",
+                                            ep.name,
+                                            format_endpoint_tooltip(ep)
+                                        ))
                                         .changed()
                                     {
                                         self.dirty = true;
@@ -820,22 +1056,216 @@ impl FerricPanelApp {
                     });
                     ui.end_row();
 
-                    ui.label(egui::RichText::new("Buffer Size").color(p.fg_secondary));
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ctrl_w, row_h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
+                    // Row 4: Buffer Size
+                    theme::label_with_help(ui, "Buffer Size", HELP_BUFFER_SIZE);
+                    let display_rate = scope_status
+                        .as_ref()
+                        .map(|s| s.sample_rate)
+                        .or_else(|| {
+                            if self.editor.mode == AudioMode::Shared {
+                                self.selected_output_endpoint().and_then(|e| e.sample_rate)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(self.editor.sample_rate)
+                        .max(1);
+                    let shared_min = if self.editor.mode == AudioMode::Shared {
+                        self.selected_output_endpoint()
+                            .and_then(|e| e.min_period_frames)
+                    } else {
+                        None
+                    };
+                    let selected_buf_ms = frames_to_ms(self.editor.buffer_frames, display_rate);
+                    let selected_buf_text = format!(
+                        "{} frames ({selected_buf_ms:.1} ms)",
+                        self.editor.buffer_frames
+                    );
+                    ui.allocate_ui(egui::vec2(ctrl_w, 0.0), |ui| {
+                        ui.set_max_width(ctrl_w);
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("buffer_frames")
+                                .width(180.0)
+                                .selected_text(selected_buf_text)
+                                .show_ui(ui, |ui| {
+                                    for &frames in BUFFER_PRESETS {
+                                        let ms = frames_to_ms(frames, display_rate);
+                                        let label = if shared_min.is_some_and(|m| frames < m) {
+                                            format!(
+                                                "{frames} frames ({ms:.1} ms) · below Shared min"
+                                            )
+                                        } else {
+                                            format!("{frames} frames ({ms:.1} ms)")
+                                        };
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.editor.buffer_frames,
+                                                frames,
+                                                label,
+                                            )
+                                            .changed()
+                                        {
+                                            self.dirty = true;
+                                        }
+                                    }
+                                });
+                            if let Some(status) = &scope_status {
+                                let actual = status.actual_period_frames;
+                                let ms = frames_to_ms(actual, status.sample_rate);
+                                let note = if actual != self.editor.buffer_frames {
+                                    format!("Using {actual} frames ({ms:.1} ms)")
+                                } else {
+                                    format!("Active: {actual} frames ({ms:.1} ms)")
+                                };
+                                ui.label(egui::RichText::new(note).size(12.0).color(p.fg_muted));
+                            } else if self.editor.mode == AudioMode::Shared
+                                && let Some(ep) = self.selected_output_endpoint()
+                                && let (Some(min_p), Some(max_p)) =
+                                    (ep.min_period_frames, ep.max_period_frames)
+                            {
+                                let note = if min_p == max_p {
+                                    let min_ms = frames_to_ms(min_p, display_rate);
+                                    format!("Shared min: {min_p} frames ({min_ms:.1} ms)")
+                                } else {
+                                    format!("Shared range: {min_p}–{max_p} frames")
+                                };
+                                ui.label(egui::RichText::new(note).size(12.0).color(p.fg_muted));
+                            }
+                        });
+                    });
+                    ui.end_row();
+                });
+        });
+
+        // Standalone contextual banners below Setup (stays completely hidden when optimal).
+        let advice = evaluate_latency_advice(
+            &self.editor,
+            scope_status.as_ref(),
+            self.selected_output_endpoint(),
+        );
+        let loopback_fallback_shown = scope_status
+            .as_ref()
+            .and_then(|s| s.fallback_reason)
+            == Some(ExclusiveFallbackReason::LoopbackRequiresShared);
+
+        if let Some(advice) = advice {
+            ui.add_space(SECTION_GAP);
+            let accent = match advice.severity {
+                AdviceSeverity::Warning => p.warning,
+                AdviceSeverity::Info => p.info,
+            };
+            theme::banner_callout(ui, accent, &advice.title, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&advice.message)
+                            .size(12.5)
+                            .color(p.fg_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if advice.suggest_exclusive && ui.button("Switch to Exclusive").clicked() {
+                        self.editor.mode = AudioMode::Exclusive;
+                        self.dirty = true;
+                    }
+                    if !loopback_fallback_shown {
+                        let (settings_label, settings_tip) = if advice.open_classic_sound_cpl {
+                            (
+                                "Classic Sound Control Panel",
+                                "Double-click your output device -> Advanced tab -> check \"Allow applications to take exclusive control of this device\".",
+                            )
+                        } else {
+                            (
+                                "Windows Sound Settings",
+                                "Opens Settings -> System -> Sound. Click your output device, then set Audio enhancements and Spatial audio to Off.",
+                            )
+                        };
+                        if ui
+                            .button(settings_label)
+                            .on_hover_text(settings_tip)
+                            .clicked()
+                            && let Err(err) =
+                                open_windows_sound_settings(advice.open_classic_sound_cpl)
+                        {
+                            self.status_message = err;
+                            self.status_is_error = true;
+                        }
+                    } else if ui.button("Switch to Shared").clicked() {
+                        self.editor.mode = AudioMode::Shared;
+                        self.dirty = true;
+                    }
+                });
+            });
+        }
+
+        if !loopback_fallback_shown
+            && let Some(hint) = evaluate_loopback_hint(&self.editor, &self.devices)
+        {
+            ui.add_space(SECTION_GAP);
+            let accent = match hint.severity {
+                AdviceSeverity::Warning => p.warning,
+                AdviceSeverity::Info => p.info,
+            };
+            theme::banner_callout(ui, accent, &hint.title, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&hint.message)
+                            .size(12.5)
+                            .color(p.fg_secondary),
+                    )
+                    .wrap(),
+                );
+                if hint.suggest_shared {
+                    ui.add_space(8.0);
+                    if ui.button("Switch to Shared").clicked() {
+                        self.editor.mode = AudioMode::Shared;
+                        self.dirty = true;
+                    }
+                }
+            });
+        }
+    }
+
+    fn render_engine_tuning_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        let summary = format!(
+            "{} Hz · {}",
+            self.editor.sample_rate,
+            format_sample_type(self.editor.sample_type)
+        );
+        let scope_status = self.status_matches_editing_scope().cloned();
+        let is_exclusive = self.editor.mode == AudioMode::Exclusive;
+        let has_input = parse_input_source(self.editor.input_device_id.as_deref()).is_enabled();
+
+        theme::collapsible_section(
+            ui,
+            "ferric_engine_tuning",
+            "Advanced Settings",
+            Some(&summary),
+            self.tuning_default_open,
+            |ui| {
+                let content_w = ui.available_width();
+                let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
+
+                egui::Grid::new("ferric_tuning_grid")
+                    .num_columns(2)
+                    .min_col_width(LABEL_COL_W)
+                    .spacing([GRID_COL_GAP, GRID_ROW_GAP])
+                    .show(ui, |ui| {
+                        theme::label_with_help(ui, "Sample Rate", HELP_SAMPLE_RATE);
+                        ui.allocate_ui(egui::vec2(ctrl_w, 0.0), |ui| {
+                            ui.set_max_width(ctrl_w);
                             ui.horizontal_wrapped(|ui| {
-                                egui::ComboBox::from_id_salt("buffer_frames")
-                                    .width(124.0)
-                                    .selected_text(format!("{} frames", self.editor.buffer_frames))
+                                egui::ComboBox::from_id_salt("sample_rate")
+                                    .width(140.0)
+                                    .selected_text(format!("{} Hz", self.editor.sample_rate))
                                     .show_ui(ui, |ui| {
-                                        for &frames in BUFFER_PRESETS {
+                                        for &rate in SUPPORTED_SAMPLE_RATES {
                                             if ui
                                                 .selectable_value(
-                                                    &mut self.editor.buffer_frames,
-                                                    frames,
-                                                    format!("{frames} frames"),
+                                                    &mut self.editor.sample_rate,
+                                                    rate,
+                                                    format!("{rate} Hz"),
                                                 )
                                                 .changed()
                                             {
@@ -844,174 +1274,29 @@ impl FerricPanelApp {
                                         }
                                     });
                                 if let Some(status) = &scope_status {
-                                    let actual = status.actual_period_frames;
-                                    let ms = (actual as f32) * 1000.0
-                                        / (status.sample_rate.max(1) as f32);
-                                    let note = if actual != self.editor.buffer_frames {
-                                        format!("Negotiated: {actual}f ({ms:.2} ms)")
-                                    } else {
-                                        format!("Actual: {actual}f ({ms:.2} ms)")
-                                    };
-                                    ui.weak(note);
-                                } else if let Some(ep) = self.selected_output_endpoint()
-                                    && let (Some(min_p), Some(max_p)) =
-                                        (ep.min_period_frames, ep.max_period_frames)
-                                {
-                                    ui.weak(format!("Shared range: {min_p}–{max_p}f"));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Active: {} Hz",
+                                            status.sample_rate
+                                        ))
+                                        .size(12.0)
+                                        .color(p.fg_muted),
+                                    );
+                                } else if self.editor.mode == AudioMode::Shared {
+                                    ui.label(
+                                        egui::RichText::new("Controlled by Windows in Shared Mode")
+                                            .size(12.0)
+                                            .color(p.fg_muted),
+                                    );
                                 }
                             });
-                        },
-                    );
-                    ui.end_row();
-                });
-
-            // Conditional Inline Latency Advisor (hidden completely when latency is optimal).
-            let advice = evaluate_latency_advice(
-                &self.editor,
-                scope_status.as_ref(),
-                self.selected_output_endpoint(),
-            );
-            let loopback_fallback_shown = scope_status
-                .as_ref()
-                .and_then(|s| s.fallback_reason)
-                == Some(ExclusiveFallbackReason::LoopbackRequiresShared);
-
-            if let Some(advice) = advice {
-                ui.add_space(10.0);
-                let accent = match advice.severity {
-                    AdviceSeverity::Warning => p.warning,
-                    AdviceSeverity::Info => p.info,
-                };
-                theme::callout(ui, accent, &advice.title, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&advice.message)
-                                .small()
-                                .color(p.fg_secondary),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if !loopback_fallback_shown {
-                            let settings_label = if advice.open_classic_sound_cpl {
-                                "Open Sound Control Panel"
-                            } else {
-                                "Windows Sound Settings"
-                            };
-                            if ui.small_button(settings_label).clicked()
-                                && let Err(err) =
-                                    open_windows_sound_settings(advice.open_classic_sound_cpl)
-                            {
-                                self.status_message = err;
-                                self.status_is_error = true;
-                            }
-                        } else if ui.small_button("Switch to Shared").clicked() {
-                            self.editor.mode = AudioMode::Shared;
-                            self.dirty = true;
-                        }
-                        if advice.suggest_exclusive
-                            && ui.small_button("Switch to Exclusive").clicked()
-                        {
-                            self.editor.mode = AudioMode::Exclusive;
-                            self.dirty = true;
-                        }
-                    });
-                });
-            }
-
-            // Contextual Loopback guidance (hidden unless a loopback input is selected, and
-            // suppressed when the live LoopbackRequiresShared warning is already shown above).
-            if !loopback_fallback_shown
-                && let Some(hint) = evaluate_loopback_hint(&self.editor, &self.devices)
-            {
-                ui.add_space(10.0);
-                let accent = match hint.severity {
-                    AdviceSeverity::Warning => p.warning,
-                    AdviceSeverity::Info => p.info,
-                };
-                theme::callout(ui, accent, &hint.title, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&hint.message)
-                                .small()
-                                .color(p.fg_secondary),
-                        )
-                        .wrap(),
-                    );
-                    if hint.suggest_shared {
-                        ui.add_space(6.0);
-                        if ui.small_button("Switch to Shared").clicked() {
-                            self.editor.mode = AudioMode::Shared;
-                            self.dirty = true;
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    fn render_engine_tuning_section(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        let summary = format!("{} Hz · {:?}", self.editor.sample_rate, self.editor.sample_type);
-        let scope_status = self.status_matches_editing_scope().cloned();
-        let is_exclusive = self.editor.mode == AudioMode::Exclusive;
-        let has_input = parse_input_source(self.editor.input_device_id.as_deref()).is_enabled();
-
-        theme::collapsible_section(
-            ui,
-            "ferric_engine_tuning",
-            "Engine Tuning",
-            Some(&summary),
-            self.tuning_default_open,
-            |ui| {
-                let content_w = ui.available_width();
-                const LABEL_COL_W: f32 = 96.0;
-                const GRID_COL_GAP: f32 = 12.0;
-                let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(180.0);
-
-                egui::Grid::new("ferric_tuning_grid")
-                    .num_columns(2)
-                    .min_col_width(LABEL_COL_W)
-                    .spacing([GRID_COL_GAP, 8.0])
-                    .show(ui, |ui| {
-                        let row_h = ui.spacing().interact_size.y;
-                        ui.label(egui::RichText::new("Sample Rate").color(p.fg_secondary));
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ctrl_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    egui::ComboBox::from_id_salt("sample_rate")
-                                        .width(124.0)
-                                        .selected_text(format!("{} Hz", self.editor.sample_rate))
-                                        .show_ui(ui, |ui| {
-                                            for &rate in SUPPORTED_SAMPLE_RATES {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.editor.sample_rate,
-                                                        rate,
-                                                        format!("{rate} Hz"),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.dirty = true;
-                                                }
-                                            }
-                                        });
-                                    if let Some(status) = &scope_status {
-                                        ui.weak(format!("Active: {} Hz", status.sample_rate));
-                                    } else if self.editor.mode == AudioMode::Shared {
-                                        ui.weak("Uses Windows mix rate");
-                                    }
-                                });
-                            },
-                        );
+                        });
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Sample Format").color(p.fg_secondary));
+                        theme::label_with_help(ui, "Sample Format", HELP_SAMPLE_FORMAT);
                         egui::ComboBox::from_id_salt("sample_type")
-                            .width(124.0)
-                            .selected_text(format!("{:?}", self.editor.sample_type))
+                            .width(140.0)
+                            .selected_text(format_sample_type(self.editor.sample_type))
                             .show_ui(ui, |ui| {
                                 for st in
                                     [SampleType::Float32, SampleType::Int24, SampleType::Int16]
@@ -1020,7 +1305,7 @@ impl FerricPanelApp {
                                         .selectable_value(
                                             &mut self.editor.sample_type,
                                             st,
-                                            format!("{st:?}"),
+                                            format_sample_type(st),
                                         )
                                         .changed()
                                     {
@@ -1032,32 +1317,41 @@ impl FerricPanelApp {
                     });
 
                 if is_exclusive || has_input {
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
                 }
 
                 // Full-width wrapping checkboxes (outside Grid so text wraps cleanly without clipping).
                 ui.scope(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.spacing_mut().item_spacing.y = 10.0;
                     if is_exclusive {
-                        if ui
-                            .checkbox(
-                                &mut self.editor.exclusive_fallback_to_shared,
-                                "Fall back to Shared mode if Exclusive is busy or blocked",
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.editor.exclusive_fallback_to_shared,
+                                    "Fall back to Shared Mode if Exclusive is busy or blocked",
+                                )
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+                            theme::help_badge(ui, HELP_EXCLUSIVE_FALLBACK);
+                        });
 
-                        if ui
-                            .checkbox(
-                                &mut self.editor.auto_release_exclusive,
-                                "Auto-release Exclusive lock when host stops or idles",
-                            )
-                            .changed()
-                        {
-                            self.dirty = true;
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.editor.auto_release_exclusive,
+                                    "Release Exclusive access when idle or stopped",
+                                )
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+                            theme::help_badge(ui, HELP_EXCLUSIVE_AUTO_RELEASE);
+                        });
 
                         if self.editor.auto_release_exclusive {
                             ui.indent("exclusive_idle_indent", |ui| {
@@ -1065,34 +1359,43 @@ impl FerricPanelApp {
                                     ui.label(
                                         egui::RichText::new("Idle timeout:").color(p.fg_secondary),
                                     );
+                                    let mut idle_secs =
+                                        self.editor.auto_release_idle_ms.div_ceil(1000).min(60);
                                     if ui
                                         .add(
-                                            egui::DragValue::new(
-                                                &mut self.editor.auto_release_idle_ms,
-                                            )
-                                            .range(0..=60_000)
-                                            .speed(250)
-                                            .suffix(" ms"),
+                                            egui::DragValue::new(&mut idle_secs)
+                                                .range(0..=60)
+                                                .speed(0.2)
+                                                .suffix(" s"),
                                         )
                                         .changed()
                                     {
+                                        self.editor.auto_release_idle_ms = idle_secs * 1000;
                                         self.dirty = true;
                                     }
-                                    ui.weak("(0 = release on stop only)");
+                                    ui.label(
+                                        egui::RichText::new("(0 s = release immediately on stop)")
+                                            .size(12.0)
+                                            .color(p.fg_muted),
+                                    );
                                 });
                             });
                         }
                     }
 
-                    if has_input
-                        && ui
-                            .checkbox(
-                                &mut self.editor.drift_compensation,
-                                "Compensate clock drift between separate input & output devices",
-                            )
-                            .changed()
-                    {
-                        self.dirty = true;
+                    if has_input {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.editor.drift_compensation,
+                                    "Keep separate input and output devices in sync",
+                                )
+                                .changed()
+                            {
+                                self.dirty = true;
+                            }
+                            theme::help_badge(ui, HELP_DRIFT_COMP);
+                        });
                     }
                 });
             },
@@ -1107,39 +1410,42 @@ impl FerricPanelApp {
                 .is_some_and(|s| s.input_latency_ms > 0.0);
 
         // Card 1: Latency Breakdown
-        theme::section(ui, "Latency Breakdown", |ui| {
-            if let Some(status) = self.status.clone() {
-                draw_latency_breakdown_bar(ui, &status, has_input);
-            } else {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "Connect an ASIO host to inspect WASAPI engine, buffer, and drift-ring latency.",
+        theme::section_with_help(
+            ui,
+            "Latency Breakdown",
+            Some(HELP_LATENCY_BREAKDOWN),
+            |ui| {
+                if let Some(status) = self.status.clone() {
+                    draw_latency_breakdown_bar(ui, &status, has_input);
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Open a music app using Ferric Audio to inspect how your total latency is split.",
+                            )
+                            .size(12.5)
+                            .color(p.fg_muted),
                         )
-                        .small()
-                        .color(p.fg_muted),
-                    )
-                    .wrap(),
-                );
-            }
-        });
+                        .wrap(),
+                    );
+                }
+            },
+        );
 
-        ui.add_space(10.0);
+        ui.add_space(SECTION_GAP);
 
         // Card 2: Clock & Buffer Health
         theme::section(ui, "Clock & Buffer Health", |ui| {
             let content_w = ui.available_width();
-            const LABEL_COL_W: f32 = 96.0;
-            const GRID_COL_GAP: f32 = 12.0;
-            let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(180.0);
+            let ctrl_w = (content_w - LABEL_COL_W - GRID_COL_GAP).max(200.0);
 
             if let Some(status) = self.status.clone() {
                 egui::Grid::new("ferric_health_grid")
                     .num_columns(2)
                     .min_col_width(LABEL_COL_W)
-                    .spacing([GRID_COL_GAP, 8.0])
+                    .spacing([GRID_COL_GAP, GRID_ROW_GAP])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Xruns").color(p.fg_secondary));
+                        theme::label_with_help(ui, "Dropouts", HELP_DROPOUTS);
                         ui.horizontal_wrapped(|ui| {
                             let xrun_color = if status.xruns == 0 {
                                 p.success
@@ -1149,14 +1455,12 @@ impl FerricPanelApp {
                             ui.label(
                                 egui::RichText::new(status.xruns.to_string())
                                     .monospace()
-                                    .strong()
+                                    .size(13.5)
                                     .color(xrun_color),
                             );
                             if ui
-                                .add_enabled(
-                                    status.xruns > 0,
-                                    egui::Button::new("Reset").small(),
-                                )
+                                .add_enabled(status.xruns > 0, egui::Button::new("Reset").small())
+                                .on_hover_text("Reset dropout counter to 0")
                                 .clicked()
                             {
                                 self.backend.send(PanelCommand::ResetXruns);
@@ -1165,31 +1469,39 @@ impl FerricPanelApp {
                         ui.end_row();
 
                         if has_input {
-                            ui.label(egui::RichText::new("Clock Drift").color(p.fg_secondary));
+                            theme::label_with_help(ui, "Clock Drift", HELP_CLOCK_DRIFT);
                             if !status.streaming {
-                                ui.weak("Idle (play or record to measure)");
+                                ui.label(
+                                    egui::RichText::new("Idle (play or record to measure)")
+                                        .size(12.5)
+                                        .color(p.fg_muted),
+                                );
                             } else if !status.drift_compensation_active {
-                                ui.weak("Bypassed (drift compensation off)");
+                                ui.label(
+                                    egui::RichText::new("Off (clock sync disabled)")
+                                        .size(12.5)
+                                        .color(p.fg_muted),
+                                );
                             } else {
                                 let ppm = self.telemetry.drift_ppm;
-                                let ppm_color = if ppm.abs() < 250.0 {
-                                    p.success
+                                let (ppm_health, ppm_color) = if ppm.abs() < 250.0 {
+                                    ("Normal", p.success)
                                 } else if ppm.abs() < 1_000.0 {
-                                    p.warning
+                                    ("Elevated", p.warning)
                                 } else {
-                                    p.error
+                                    ("High", p.error)
                                 };
                                 ui.label(
-                                    egui::RichText::new(format!("{ppm:+.1} ppm"))
+                                    egui::RichText::new(format!("{ppm:+.1} ppm ({ppm_health})"))
                                         .monospace()
-                                        .strong()
+                                        .size(13.0)
                                         .color(ppm_color),
                                 );
                             }
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Capture Ring").color(p.fg_secondary));
-                            ui.allocate_ui(egui::vec2(ctrl_w, 16.0), |ui| {
+                            theme::label_with_help(ui, "Input Buffer", HELP_INPUT_BUFFER);
+                            ui.allocate_ui(egui::vec2(ctrl_w, 20.0), |ui| {
                                 ui.set_max_width(ctrl_w);
                                 draw_ring_fill_gauge(
                                     ui,
@@ -1205,9 +1517,9 @@ impl FerricPanelApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Live xrun counter, clock drift, and capture ring fill appear while a host is connected.",
+                            "Live dropout count, clock drift, and input buffer health appear while an audio app is connected.",
                         )
-                        .small()
+                        .size(12.5)
                         .color(p.fg_muted),
                     )
                     .wrap(),
@@ -1215,7 +1527,7 @@ impl FerricPanelApp {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(SECTION_GAP);
 
         // Card 3: Built-in Test Tone
         theme::section(ui, "Test Tone", |ui| {
@@ -1223,15 +1535,13 @@ impl FerricPanelApp {
             let tone_running = self.test_tone.is_running();
 
             ui.horizontal_wrapped(|ui| {
-                let btn_label = if tone_running {
-                    "Stop Test Tone"
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let clicked = if tone_running {
+                    theme::secondary_button(ui, "Stop Test Tone").clicked()
                 } else {
-                    "Play Test Tone"
+                    theme::primary_button(ui, !host_streaming, "Play Test Tone").clicked()
                 };
-                if ui
-                    .add_enabled(!host_streaming || tone_running, egui::Button::new(btn_label))
-                    .clicked()
-                {
+                if clicked {
                     if tone_running {
                         self.test_tone.stop();
                         self.test_tone_error = None;
@@ -1258,17 +1568,21 @@ impl FerricPanelApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(12.0);
             let out_active = self.status.is_some() || tone_running;
             draw_peak_meter(ui, "Out", &self.meter_out, out_active);
-
             ui.add_space(4.0);
+            draw_meter_scale(ui);
+
+            ui.add_space(8.0);
             if host_streaming {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("Disabled while an ASIO host is actively streaming.")
-                            .small()
-                            .color(p.fg_muted),
+                        egui::RichText::new(
+                            "Disabled while an audio app is actively playing or recording.",
+                        )
+                        .size(12.5)
+                        .color(p.fg_muted),
                     )
                     .wrap(),
                 );
@@ -1279,18 +1593,22 @@ impl FerricPanelApp {
                     p.success
                 };
                 ui.add(
-                    egui::Label::new(egui::RichText::new(info.summary_line()).small().color(color))
-                        .wrap(),
+                    egui::Label::new(
+                        egui::RichText::new(info.summary_line())
+                            .size(12.5)
+                            .color(color),
+                    )
+                    .wrap(),
                 );
             } else if let Some(err) = &self.test_tone_error {
-                ui.add(egui::Label::new(egui::RichText::new(err).small().color(p.error)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(err).size(12.5).color(p.error)).wrap());
             } else {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Plays a 440 Hz (-18 dBFS) sine directly to your selected Output Device & Mode.",
+                            "Plays a gentle 440 Hz tone (-18 dBFS) directly to your selected Output Device and Audio Mode.",
                         )
-                        .small()
+                        .size(12.5)
                         .color(p.fg_muted),
                     )
                     .wrap(),
@@ -1298,33 +1616,70 @@ impl FerricPanelApp {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(SECTION_GAP);
 
-        // Card 4: System Audio shortcuts
+        // Card 4: System Audio & Settings File
         theme::section(ui, "System Audio", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Windows Sound Settings").clicked()
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if theme::secondary_button(ui, "Windows Sound Settings")
+                    .on_hover_text(
+                        "Opens Settings -> System -> Sound. Click your output device, then set Audio enhancements and Spatial audio to Off.",
+                    )
+                    .clicked()
                     && let Err(err) = open_windows_sound_settings(false)
                 {
                     self.status_message = err;
                     self.status_is_error = true;
                 }
-                if ui.button("Sound Control Panel (mmsys.cpl)").clicked()
+                if theme::secondary_button(ui, "Classic Sound Control Panel")
+                    .on_hover_text(
+                        "Open the classic Windows Sound dialog to enable Exclusive Mode permissions or change your device's default sample rate.",
+                    )
+                    .clicked()
                     && let Err(err) = open_windows_sound_settings(true)
                 {
                     self.status_message = err;
                     self.status_is_error = true;
                 }
             });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            let cfg_path = config_path();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui
+                    .button("Open Folder")
+                    .on_hover_text("Open the configuration folder in Windows Explorer")
+                    .clicked()
+                    && let Err(err) = open_config_folder(&cfg_path)
+                {
+                    self.status_message = err;
+                    self.status_is_error = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(cfg_path.display().to_string())
+                            .monospace()
+                            .size(11.5)
+                            .color(p.fg_muted),
+                    )
+                    .wrap(),
+                );
+            });
         });
     }
 
     fn render_ui(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
+        self.render_top_bar(ui, p);
         self.render_footer(ui, p);
 
         // Keep CentralPanel flush so the ScrollArea's vertical scrollbar sits cleanly at the
-        // window's right edge, with the 14px content padding applied inside the scroll viewport.
+        // window's right edge, with generous content margins inside the scroll viewport.
         let panel_frame = egui::Frame::new()
             .fill(p.bg_canvas)
             .inner_margin(egui::Margin::ZERO);
@@ -1336,17 +1691,17 @@ impl FerricPanelApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::same(14))
+                            .inner_margin(egui::Margin::symmetric(20, 16))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                self.render_header(ui, p);
-                                ui.add_space(10.0);
                                 match self.active_tab {
                                     PanelTab::Audio => {
+                                        self.render_profile_strip(ui, p);
+                                        ui.add_space(SECTION_GAP);
                                         self.render_telemetry_section(ui, p);
-                                        ui.add_space(10.0);
+                                        ui.add_space(SECTION_GAP);
                                         self.render_configuration_section(ui, p);
-                                        ui.add_space(10.0);
+                                        ui.add_space(SECTION_GAP);
                                         self.render_engine_tuning_section(ui, p);
                                     }
                                     PanelTab::Diagnostics => {
@@ -1356,19 +1711,6 @@ impl FerricPanelApp {
                             });
                     });
             });
-    }
-}
-
-fn format_endpoint_label(ep: &EndpointInfo) -> String {
-    let default_tag = if ep.is_default { " [Default]" } else { "" };
-    match (ep.min_period_frames, ep.max_period_frames) {
-        (Some(min_p), Some(max_p)) => {
-            format!(
-                "{} ({} ch, {}-{}f){}",
-                ep.name, ep.channels, min_p, max_p, default_tag
-            )
-        }
-        _ => format!("{} ({} ch){}", ep.name, ep.channels, default_tag),
     }
 }
 
@@ -1461,14 +1803,17 @@ mod layout_tests {
                         text.pos.x
                     ));
                 }
-                // Check for unexpected ellipsis truncation on labels (allow ComboBox device labels).
-                if text.galley.elided
-                    && !text.galley.text().contains("Speakers")
-                    && !text.galley.text().contains("Microphone")
-                {
+                // Check for unexpected ellipsis truncation on static labels (allow intentional
+                // truncation on long device names, long host exe names, and long footer paths).
+                let t = text.galley.text();
+                let allowed_elide = t.contains("Speakers")
+                    || t.contains("Microphone")
+                    || t.contains("Desktop Audio:")
+                    || t.contains("Ableton")
+                    || t.contains("Saved to ");
+                if text.galley.elided && !allowed_elide {
                     issues.push(format!(
-                        "TEXT ELIDED: {:?} (right={text_right:.1}, limit={effective_limit:.1})",
-                        text.galley.text()
+                        "TEXT ELIDED: {t:?} (right={text_right:.1}, limit={effective_limit:.1})"
                     ));
                 }
             }
@@ -1580,15 +1925,15 @@ mod layout_tests {
             HostProfileOverride::from_core_settings(&app.editor),
         );
 
+        let min_w = MIN_WINDOW_SIZE[0];
         // Test both tabs across tall (no scrollbar) and short (scrollbar active) viewports at minimum width.
         for tab in [PanelTab::Audio, PanelTab::Diagnostics] {
             app.active_tab = tab;
-            for height in [900.0_f32, 420.0_f32] {
-                let width = 500.0;
+            for height in [900.0_f32, MIN_WINDOW_SIZE[1]] {
                 let raw_input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(width, height),
+                        egui::vec2(min_w, height),
                     )),
                     ..Default::default()
                 };
@@ -1602,18 +1947,73 @@ mod layout_tests {
                     last_shapes = output.shapes;
                 }
 
-                let (text_count, issues) = collect_layout_issues(&last_shapes, width);
+                let (text_count, issues) = collect_layout_issues(&last_shapes, min_w);
                 assert!(
                     text_count >= 15,
                     "Expected tab {tab:?} to render >= 15 text runs, got {text_count}"
                 );
                 assert!(
                     issues.is_empty(),
-                    "Found horizontal layout issues on {tab:?} at {width}x{height}px:\n{}",
+                    "Found horizontal layout issues on {tab:?} at {min_w}x{height}px:\n{}",
                     issues.join("\n")
                 );
             }
         }
+
+        // Also verify offline Shared Mode (triggers "Will use 480 frames..." advisor + Shared min note)
+        // at minimum width with zero horizontal clipping.
+        app.active_tab = PanelTab::Audio;
+        app.status = None;
+        app.editor.mode = AudioMode::Shared;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(min_w, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut last_shapes = Vec::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(raw_input.clone(), |ui| {
+                app.render_ui(ui);
+            });
+            output.textures_delta.clear();
+            last_shapes = output.shapes;
+        }
+        let (_, offline_issues) = collect_layout_issues(&last_shapes, min_w);
+        assert!(
+            offline_issues.is_empty(),
+            "Found horizontal layout issues in offline Shared Mode at {min_w}px:\n{}",
+            offline_issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn beginner_friendly_value_formatters_work_as_expected() {
+        assert_eq!(format_sample_type(SampleType::Float32), "32-bit Float");
+        assert_eq!(format_sample_type(SampleType::Int24), "24-bit");
+        assert_eq!(format_sample_type(SampleType::Int16), "16-bit");
+        assert!((frames_to_ms(480, 48_000) - 10.0).abs() < 1e-4);
+
+        let ep = EndpointInfo {
+            id: "dac-1".to_string(),
+            name: "Speakers (Realtek Audio)".to_string(),
+            direction: EndpointDirection::Output,
+            is_default: true,
+            channels: 2,
+            sample_rate: Some(48_000),
+            min_period_frames: Some(480),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+        };
+        assert_eq!(
+            format_endpoint_label(&ep),
+            "Speakers (Realtek Audio) · Default"
+        );
+        let tip = format_endpoint_tooltip(&ep);
+        assert!(tip.contains("2 ch"));
+        assert!(tip.contains("48000 Hz"));
+        assert!(tip.contains("Shared min: 480 frames"));
     }
 
     #[test]
