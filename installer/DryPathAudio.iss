@@ -7,7 +7,8 @@
 
 #define MyAppName "DryPath Audio"
 #define MyAppPublisher "DryPath Audio"
-#define MyAppURL "https://github.com/benfo/drypath-audio"
+#define MyAppURL "https://benfourie.com/drypath"
+#define MyRepoURL "https://github.com/benfo/drypath"
 #define MyPanelExeName "DryPathPanel.exe"
 #define MyDriverDllName "DryPath.dll"
 
@@ -18,8 +19,8 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}/issues
-AppUpdatesURL={#MyAppURL}/releases
+AppSupportURL={#MyRepoURL}/issues
+AppUpdatesURL={#MyRepoURL}/releases
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes

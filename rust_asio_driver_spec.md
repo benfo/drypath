@@ -17,7 +17,7 @@ DryPath Audio is a universal Windows ASIO driver backed directly by WASAPI (via 
 - **Scope (v0.1):** 64-bit (`x86_64`) user-mode driver only. No kernel-mode `.sys` driver, no cross-platform support, and no in-driver DSP mixing.
 
 ```text
-drypath-audio/
+drypath/
 ├── Cargo.toml
 ├── .cargo/config.toml        # Static MSVC CRT (+crt-static) for zero runtime prerequisites
 ├── .github/workflows/        # CI (test/clippy/build) and Release (installer + portable ZIP)

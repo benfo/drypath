@@ -12,7 +12,7 @@ A free, low-latency, hardware-agnostic Windows ASIO driver written in Rust. It t
 
 ## Download & Install
 
-1. Download **`DryPathAudio-0.1.0-Setup.exe`** from the [Releases](https://github.com/benfo/drypath-audio/releases) page.
+1. Download **`DryPathAudio-0.1.0-Setup.exe`** from the [Releases](https://github.com/benfo/drypath/releases) page (or [benfourie.com/drypath](https://benfourie.com/drypath)).
 2. Run the installer — it installs `DryPath.dll` and `DryPathPanel.exe` to `C:\Program Files\DryPath Audio\`, registers the 64-bit ASIO driver automatically, and adds **DryPath Audio Control Panel** to the Start Menu.
 3. Open your DAW or music app and select **DryPath Audio** as your ASIO device.
 

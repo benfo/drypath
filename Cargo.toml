@@ -11,7 +11,8 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Free, low-latency, hardware-agnostic Windows ASIO driver backed directly by WASAPI"
-repository = "https://github.com/benfo/drypath-audio"
+repository = "https://github.com/benfo/drypath"
+homepage = "https://benfourie.com/drypath"
 
 [workspace.dependencies]
 drypath-common = { path = "crates/common" }
