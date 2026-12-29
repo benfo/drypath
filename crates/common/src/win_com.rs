@@ -4,13 +4,16 @@ use std::ffi::c_void;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::Media::Audio::{IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Media, AudioClientProperties, IAudioClient,
+    IAudioClient2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
-use windows_core::PWSTR;
+use windows_core::{Interface, PWSTR};
 
 /// RAII guard for MTA COM initialization that safely handles threads already initialized in STA.
 pub struct ComGuard {
@@ -95,4 +98,23 @@ pub fn get_device_friendly_name(device: &IMMDevice) -> String {
     } else {
         name
     }
+}
+
+/// Requests WASAPI Raw Mode (`AUDCLNT_STREAMOPTIONS_RAW`) via `IAudioClient2::SetClientProperties`
+/// before `GetMixFormat` / `GetSharedModeEnginePeriod` / `Initialize*` so Windows bypasses
+/// third-party audio enhancement APOs (e.g., Nahimic/Realtek effects) in Shared Mode.
+///
+/// Returns `true` if the endpoint accepted Raw Mode, or `false` if unsupported (leaving the
+/// client untouched so callers can proceed with normal Shared Mode).
+pub fn try_enable_raw_stream_properties(client: &IAudioClient) -> bool {
+    let Ok(ac2) = client.cast::<IAudioClient2>() else {
+        return false;
+    };
+    let props = AudioClientProperties {
+        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+        bIsOffload: false.into(),
+        eCategory: AudioCategory_Media,
+        Options: AUDCLNT_STREAMOPTIONS_RAW,
+    };
+    unsafe { ac2.SetClientProperties(&props) }.is_ok()
 }

@@ -21,9 +21,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetEvent, SetWaitableTimer,
-    TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
+    AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    AvSetMmThreadPriority, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_core::{PCWSTR, w};
 
@@ -213,6 +213,9 @@ impl MmcssGuard {
         let mut task_index = 0u32;
         let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }
             .unwrap_or_default();
+        if !handle.is_invalid() && !handle.0.is_null() {
+            let _ = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL) };
+        }
         Self { handle }
     }
 }
@@ -1069,11 +1072,11 @@ impl RenderContext {
             }
         };
 
-        // Low-water pacing: only refill up to ~2 periods instead of stuffing the entire Shared ring,
-        // while still guaranteeing room for at least one ASIO block (e.g. after Exclusive fallback).
-        let target_max_padding = (stream.period_frames as usize * 2)
-            .max(self.asio_frames)
-            .min(stream.buffer_frames as usize);
+        let target_max_padding = shared_target_max_padding(
+            stream.period_frames as usize,
+            self.asio_frames,
+            stream.buffer_frames as usize,
+        );
         let mut avail = target_max_padding.saturating_sub(padding);
         let mut block_peak = 0.0_f32;
 
@@ -1429,5 +1432,65 @@ fn render_thread_main(
     // Cleanly stop and drop the WASAPI stream before thread exit (releases Exclusive lock).
     if let Some(stream) = stream_opt.take() {
         let _ = unsafe { stream.audio_client.Stop() };
+    }
+}
+
+/// Computes the Shared-mode refill ceiling (`target_max_padding`) in frames.
+///
+/// Targets **1 period** of steady-state queuing (cutting a full period of delay compared to
+/// refilling up to `2 * period_frames`, which double-stuffs on the first wakeup) while keeping
+/// half a period of jitter headroom so slightly-early wakeups still write one block without
+/// skipping callbacks.
+#[inline]
+pub(crate) fn shared_target_max_padding(
+    period_frames: usize,
+    asio_frames: usize,
+    buffer_frames: usize,
+) -> usize {
+    let jitter_headroom = period_frames / 2;
+    let one_period_ceiling = period_frames.saturating_add(jitter_headroom);
+    let min_for_asio = asio_frames.saturating_add(jitter_headroom);
+    one_period_ceiling.max(min_for_asio).min(buffer_frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shared_target_max_padding;
+
+    #[test]
+    fn shared_pacing_avoids_double_stuffing_on_wakeup() {
+        // 480-frame Shared period with 1056-frame ring:
+        // padding == 0 -> avail = 720 -> writes exactly 1 block (480), NOT 2 blocks (960).
+        let cap = shared_target_max_padding(480, 480, 1056);
+        assert_eq!(cap, 720);
+        assert_eq!(cap / 480, 1);
+
+        // Slight early-wakeup jitter (padding == 120): still writes 1 block (avail == 600 >= 480).
+        assert!(cap - 120 >= 480);
+
+        // Spurious double-wakeup (padding == 480): skips write (avail == 240 < 480).
+        assert!(cap - 480 < 480);
+    }
+
+    #[test]
+    fn shared_pacing_handles_low_latency_128_and_fallback_mismatches() {
+        // Low-latency 128-frame Shared stream (256-frame ring): stays at 1 period.
+        let cap_128 = shared_target_max_padding(128, 128, 256);
+        assert_eq!(cap_128, 192);
+        assert_eq!(cap_128 / 128, 1);
+
+        // Exclusive (128f) -> Shared fallback (480f): writes enough 128f blocks (>= 480f) to feed
+        // each 480f Shared engine tick without starving.
+        let cap_fb_small = shared_target_max_padding(480, 128, 1056);
+        assert_eq!(cap_fb_small, 720);
+        assert!((cap_fb_small / 128) * 128 >= 480);
+
+        // Larger ASIO block (256f) over smaller Shared period (128f): guarantees room for 1 ASIO block.
+        let cap_fb_large = shared_target_max_padding(128, 256, 512);
+        assert_eq!(cap_fb_large, 320);
+        assert!(cap_fb_large >= 256);
+
+        // Tight single-period buffer clamps to buffer_frames.
+        assert_eq!(shared_target_max_padding(480, 480, 480), 480);
     }
 }

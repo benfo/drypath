@@ -10,6 +10,7 @@ use windows_core::Interface;
 use crate::ipc::{EndpointDirection, EndpointInfo};
 use crate::win_com::{
     CoTaskMemBox, ComGuard, create_device_enumerator, get_device_friendly_name, get_device_id,
+    try_enable_raw_stream_properties,
 };
 
 /// Enumerates all active Windows WASAPI playback and capture endpoints along with
@@ -47,6 +48,9 @@ pub fn enumerate_endpoints() -> Result<Vec<EndpointInfo>, String> {
                 unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
                     .ok()
                     .and_then(|client| {
+                        // Match the driver's Shared Mode RAW stream probing so reported periods
+                        // reflect APO-bypassed capabilities when the endpoint supports Raw Mode.
+                        let _ = try_enable_raw_stream_properties(&client);
                         let mix_raw: *mut WAVEFORMATEX = unsafe { client.GetMixFormat() }.ok()?;
                         let _g = CoTaskMemBox(mix_raw);
                         if mix_raw.is_null() {

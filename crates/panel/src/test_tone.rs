@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 
 use ferric_common::win_com::{
     CoTaskMemBox, ComGuard, create_device_enumerator, get_device_friendly_name,
+    try_enable_raw_stream_properties,
 };
 use ferric_common::{
     AudioMode, DriverConfig, ExclusiveFallbackReason, SampleType, TEST_TONE_RELEASED_EVENT_NAME,
@@ -135,7 +136,7 @@ impl TestToneInfo {
             None => "",
         };
         format!(
-            "Playing 440 Hz (-18 dBFS) · {mode_str}{fallback_note} · {} Hz · {}f ({ms:.1} ms)",
+            "Playing 440 Hz tone · {mode_str}{fallback_note} · {} Hz · {} frames ({ms:.1} ms)",
             self.sample_rate, self.period_frames
         )
     }
@@ -648,53 +649,69 @@ unsafe fn write_sample(dst: *mut u8, fmt: ToneSampleFormat, sample: f32) {
 
 fn open_shared_client(
     device: &IMMDevice,
-    mix_raw: *const WAVEFORMATEX,
-    mix_fmt: ToneSampleFormat,
-    mix_rate: u32,
     desired_period: u32,
-) -> Result<(IAudioClient, ToneSampleFormat, u32, u32), String> {
-    let mut client = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
-        .map_err(|e| format!("Activate(IAudioClient) failed: {e}"))?;
-    let mut initialized = false;
-    let mut chosen_period = desired_period;
-
-    if let Ok(ac3) = client.cast::<IAudioClient3>() {
-        let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
-        if unsafe {
-            ac3.GetSharedModeEnginePeriod(
-                mix_raw,
-                &mut def_f,
-                &mut fund_f,
-                &mut min_f,
-                &mut max_f,
-            )
+) -> Result<(IAudioClient, ToneSampleFormat, u16, u32, u32), String> {
+    for use_raw in [true, false] {
+        let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+            continue;
+        };
+        if use_raw && !try_enable_raw_stream_properties(&client) {
+            continue;
         }
-        .is_ok()
-            && min_f > 0
-        {
-            chosen_period = align_period_frames(desired_period, min_f, max_f, fund_f.max(1));
+        let Ok(mix_raw) = (unsafe { client.GetMixFormat() }) else {
+            continue;
+        };
+        let _mix_guard = CoTaskMemBox(mix_raw);
+        let Ok((mix_fmt, channels, mix_rate)) = parse_wave_format(mix_raw) else {
+            continue;
+        };
+        if let Ok(ac3) = client.cast::<IAudioClient3>() {
+            let (mut def_f, mut fund_f, mut min_f, mut max_f) = (0, 0, 0, 0);
             if unsafe {
-                ac3.InitializeSharedAudioStream(
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    chosen_period,
+                ac3.GetSharedModeEnginePeriod(
                     mix_raw,
-                    None,
+                    &mut def_f,
+                    &mut fund_f,
+                    &mut min_f,
+                    &mut max_f,
                 )
             }
             .is_ok()
+                && min_f > 0
             {
-                initialized = true;
+                let chosen_period =
+                    align_period_frames(desired_period, min_f, max_f, fund_f.max(1));
+                if unsafe {
+                    ac3.InitializeSharedAudioStream(
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        chosen_period,
+                        mix_raw,
+                        None,
+                    )
+                }
+                .is_ok()
+                {
+                    return Ok((client, mix_fmt, channels, mix_rate, chosen_period));
+                }
             }
         }
     }
 
-    if !initialized {
-        client = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
+    let mut last_err = None;
+    for use_raw in [true, false] {
+        let client = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
             .map_err(|e| format!("Activate(IAudioClient) failed: {e}"))?;
+        if use_raw && !try_enable_raw_stream_properties(&client) {
+            continue;
+        }
+        let mix_raw = unsafe { client.GetMixFormat() }
+            .map_err(|e| format!("GetMixFormat failed: {e}"))?;
+        let _mix_guard = CoTaskMemBox(mix_raw);
+        let (mix_fmt, channels, mix_rate) = parse_wave_format(mix_raw)?;
         let mut def_hns = 0i64;
         let _ = unsafe { client.GetDevicePeriod(Some(&mut def_hns), None) };
-        chosen_period = hns_to_frames(def_hns, mix_rate).max(64);
-        unsafe {
+        let chosen_period = hns_to_frames(def_hns, mix_rate).max(64);
+        match unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -703,16 +720,22 @@ fn open_shared_client(
                 mix_raw,
                 None,
             )
+        } {
+            Ok(()) => return Ok((client, mix_fmt, channels, mix_rate, chosen_period)),
+            Err(e) => last_err = Some(e),
         }
-        .map_err(|e| format!("Shared test tone Initialize failed: {e}"))?;
     }
 
-    Ok((client, mix_fmt, mix_rate, chosen_period))
+    Err(match last_err {
+        Some(e) => format!("Shared test tone Initialize failed: {e}"),
+        None => "Shared test tone Initialize failed".to_string(),
+    })
 }
 
 struct OpenedToneClient {
     audio_client: IAudioClient,
     format: ToneSampleFormat,
+    channels: u16,
     sample_rate: u32,
     period_frames: u32,
     negotiated_mode: AudioMode,
@@ -771,7 +794,7 @@ fn tone_thread_main(
         }
     };
     let _mix_guard = CoTaskMemBox(mix_raw);
-    let (mix_fmt, channels, mix_rate) = match parse_wave_format(mix_raw) {
+    let (_, channels, mix_rate) = match parse_wave_format(mix_raw) {
         Ok(parsed) => parsed,
         Err(err) => {
             let _ = startup_tx.send(Err(err));
@@ -782,10 +805,11 @@ fn tone_thread_main(
     let opened: Result<OpenedToneClient, String> = match settings.mode {
         AudioMode::Shared => {
             drop(probe_client);
-            open_shared_client(&device, mix_raw, mix_fmt, mix_rate, settings.buffer_frames).map(
-                |(audio_client, format, sample_rate, period_frames)| OpenedToneClient {
+            open_shared_client(&device, settings.buffer_frames).map(
+                |(audio_client, format, channels, sample_rate, period_frames)| OpenedToneClient {
                     audio_client,
                     format,
+                    channels,
                     sample_rate,
                     period_frames,
                     negotiated_mode: AudioMode::Shared,
@@ -853,6 +877,7 @@ fn tone_thread_main(
                         Ok((audio_client, period_frames)) => Ok(OpenedToneClient {
                             audio_client,
                             format: fmt,
+                            channels,
                             sample_rate: rate,
                             period_frames,
                             negotiated_mode: AudioMode::Exclusive,
@@ -867,18 +892,12 @@ fn tone_thread_main(
                                 None
                             };
                             if settings.exclusive_fallback_to_shared && let Some(reason) = fb {
-                                open_shared_client(
-                                    &device,
-                                    mix_raw,
-                                    mix_fmt,
-                                    mix_rate,
-                                    settings.buffer_frames,
-                                )
-                                .map(
-                                    |(audio_client, format, sample_rate, period_frames)| {
+                                open_shared_client(&device, settings.buffer_frames).map(
+                                    |(audio_client, format, ch, sample_rate, period_frames)| {
                                         OpenedToneClient {
                                             audio_client,
                                             format,
+                                            channels: ch,
                                             sample_rate,
                                             period_frames,
                                             negotiated_mode: AudioMode::Shared,
@@ -887,9 +906,9 @@ fn tone_thread_main(
                                     },
                                 )
                             } else if e.code() == AUDCLNT_E_DEVICE_IN_USE {
-                                Err("Test tone blocked: device is in use exclusively by another app (AUDCLNT_E_DEVICE_IN_USE)".to_string())
+                                Err("Test tone blocked: another app is using this device in Exclusive Mode.".to_string())
                             } else if e.code() == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
-                                Err("Test tone blocked: Exclusive mode is disabled in Windows Sound Settings".to_string())
+                                Err("Test tone blocked: Exclusive Mode is disabled for this device in Classic Sound Control Panel.".to_string())
                             } else {
                                 Err(format!("Exclusive test tone failed: {e}"))
                             }
@@ -907,6 +926,7 @@ fn tone_thread_main(
     let OpenedToneClient {
         audio_client,
         format,
+        channels,
         sample_rate,
         period_frames,
         negotiated_mode,
