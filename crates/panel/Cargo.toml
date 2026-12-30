@@ -16,3 +16,6 @@ eframe.workspace = true
 drypath-common.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }

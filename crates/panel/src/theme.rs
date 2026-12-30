@@ -44,18 +44,18 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg_canvas: Color32::from_rgb(18, 18, 21),
-    bg_chrome: Color32::from_rgb(22, 22, 26),
-    bg_card: Color32::from_rgb(26, 26, 31),
-    bg_elevated: Color32::from_rgb(33, 33, 40),
-    bg_input: Color32::from_rgb(34, 34, 41),
-    bg_input_hover: Color32::from_rgb(44, 44, 53),
-    bg_input_active: Color32::from_rgb(52, 52, 63),
+    bg_canvas: Color32::from_rgb(22, 22, 27),
+    bg_chrome: Color32::from_rgb(28, 28, 34),
+    bg_card: Color32::from_rgb(33, 33, 40),
+    bg_elevated: Color32::from_rgb(24, 24, 30),
+    bg_input: Color32::from_rgb(26, 26, 32),
+    bg_input_hover: Color32::from_rgb(44, 44, 54),
+    bg_input_active: Color32::from_rgb(52, 52, 64),
     bg_track: Color32::from_rgb(14, 14, 17),
 
-    border_subtle: Color32::from_rgb(40, 40, 49),
-    border: Color32::from_rgb(54, 54, 65),
-    border_hover: Color32::from_rgb(80, 80, 95),
+    border_subtle: Color32::from_rgb(48, 48, 58),
+    border: Color32::from_rgb(64, 64, 78),
+    border_hover: Color32::from_rgb(92, 92, 110),
 
     fg_primary: Color32::from_rgb(244, 244, 248),
     fg_secondary: Color32::from_rgb(186, 186, 198),
@@ -143,8 +143,12 @@ fn install_system_fonts(ctx: &egui::Context) {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
         .join("Fonts");
-    let local_fonts = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"));
+    let local_fonts = std::env::var_os("LOCALAPPDATA").map(|d| {
+        PathBuf::from(d)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts")
+    });
 
     let mut proportional_candidates = vec![
         win_fonts.join("segoeui.ttf"),
@@ -217,25 +221,27 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
     ctx.style_mut_of(theme, |style| {
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::new(17.0, semibold_family()));
+            .insert(TextStyle::Heading, FontId::new(16.0, semibold_family()));
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(12.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(11.5, FontFamily::Proportional),
         );
-        style
-            .text_styles
-            .insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        );
 
-        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 6.0);
-        style.spacing.interact_size = Vec2::new(40.0, 30.0);
+        // Explicit section/row gaps add to this base rhythm in egui.
+        style.spacing.item_spacing = Vec2::new(8.0, 4.0);
+        style.spacing.button_padding = Vec2::new(11.0, 5.0);
+        style.spacing.interact_size = Vec2::new(38.0, 28.0);
         style.spacing.combo_height = 260.0;
         style.spacing.icon_width = 16.0;
         style.spacing.icon_spacing = 8.0;
@@ -298,34 +304,52 @@ fn apply_theme(ctx: &egui::Context, theme: egui::Theme, p: &Palette, dark: bool)
 
 /// Airy modern card container with soft corners and hairline border.
 pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    section_with_help(ui, title, None, body);
+    section_with_meta(ui, title, None, None, body);
 }
 
-/// Airy modern card container with an optional quiet `(?)` tooltip next to the section title.
-pub fn section_with_help(
+/// Airy modern card container with an uppercase studio header, optional right-aligned monospace
+/// metadata, and optional `(?)` help tooltip.
+pub fn section_with_meta(
     ui: &mut egui::Ui,
     title: &str,
+    meta: Option<&str>,
     help: Option<&str>,
     body: impl FnOnce(&mut egui::Ui),
 ) {
     let p = palette(ui);
+    let upper = title.to_ascii_uppercase();
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_LG)
-        .inner_margin(Margin::symmetric(18, 16))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(tip) = help {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(semibold(title).size(12.5).color(p.fg_muted));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    semibold(&upper)
+                        .size(11.5)
+                        .color(p.fg_secondary)
+                        .extra_letter_spacing(0.5),
+                );
+                if let Some(tip) = help {
                     help_badge(ui, tip);
-                });
-            } else {
-                ui.label(semibold(title).size(12.5).color(p.fg_muted));
-            }
-            ui.add_space(10.0);
+                }
+                if let Some(m) = meta
+                    && !m.is_empty()
+                {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(m)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.fg_muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(8.0);
             body(ui);
         });
 }
@@ -367,17 +391,8 @@ pub fn help_badge(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
         .on_hover_text(tooltip)
 }
 
-/// Standard form label paired with a quiet inline `(?)` help badge.
-pub fn label_with_help(ui: &mut egui::Ui, text: &str, tooltip: &str) {
-    let p = palette(ui);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(egui::RichText::new(text).color(p.fg_secondary));
-        help_badge(ui, tooltip);
-    });
-}
-
-/// Airy collapsible card container (collapsed by default for progressive disclosure).
+/// Airy collapsible card container without body indentation so form labels stay aligned
+/// on the exact same left vertical rail as non-collapsible sections.
 pub fn collapsible_section(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -387,28 +402,128 @@ pub fn collapsible_section(
     body: impl FnOnce(&mut egui::Ui),
 ) {
     let p = palette(ui);
+    let upper = title.to_ascii_uppercase();
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_LG)
-        .inner_margin(Margin::symmetric(18, 13))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let mut header_text = title.to_string();
+            let open = state.is_open();
+            let header_w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(header_w, 20.0), Sense::hover());
+            let hovered = ui.rect_contains_pointer(rect);
+            let title_color = if hovered { p.fg_primary } else { p.fg_muted };
+
+            let mut header_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            header_ui.spacing_mut().item_spacing.x = 6.0;
+            let (chev_rect, _) = header_ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+            let c = chev_rect.center();
+            let pts = if open {
+                vec![
+                    egui::pos2(c.x - 4.0, c.y - 2.0),
+                    egui::pos2(c.x + 4.0, c.y - 2.0),
+                    egui::pos2(c.x, c.y + 3.0),
+                ]
+            } else {
+                vec![
+                    egui::pos2(c.x - 2.0, c.y - 4.0),
+                    egui::pos2(c.x + 3.0, c.y),
+                    egui::pos2(c.x - 2.0, c.y + 4.0),
+                ]
+            };
+            header_ui
+                .painter()
+                .add(egui::Shape::convex_polygon(pts, title_color, Stroke::NONE));
+            header_ui.add(
+                egui::Label::new(
+                    semibold(&upper)
+                        .size(11.0)
+                        .color(title_color)
+                        .extra_letter_spacing(0.5),
+                )
+                .selectable(false),
+            );
             if let Some(s) = summary
                 && !s.is_empty()
             {
-                header_text = format!("{title}  ·  {s}");
-            }
-            egui::CollapsingHeader::new(semibold(header_text).size(12.5).color(p.fg_muted))
-                .id_salt(id_salt)
-                .default_open(default_open)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add_space(10.0);
-                    body(ui);
+                header_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.fg_muted),
+                        )
+                        .selectable(false),
+                    );
                 });
+            }
+            let resp = ui.interact(rect, id.with("header_toggle"), Sense::click());
+            if resp.clicked() {
+                state.toggle(ui);
+            }
+            let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+            if state.is_open() {
+                ui.add_space(12.0);
+                body(ui);
+            }
+            state.store(ui.ctx());
         });
+}
+
+/// Unified 2-column form row primitive guaranteeing identical left-rail alignment,
+/// vertical label centering on the first control line, and predictable vertical height.
+pub fn form_row(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    col_gap: f32,
+    label: &str,
+    help: Option<&str>,
+    body: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let p = palette(ui);
+    let row_h = ui.spacing().interact_size.y;
+    let orig_item_spacing_x = ui.spacing().item_spacing.x;
+    let total_w = ui.available_width();
+    let ctrl_w = (total_w - label_w - col_gap).max(160.0);
+
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (label_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, row_h), Sense::hover());
+        let mut label_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(label_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        label_ui.spacing_mut().item_spacing.x = 6.0;
+        label_ui.label(egui::RichText::new(label).color(p.fg_secondary));
+        if let Some(tip) = help {
+            help_badge(&mut label_ui, tip);
+        }
+
+        ui.add_space(col_gap);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = orig_item_spacing_x;
+            ui.set_width(ctrl_w);
+            ui.set_max_width(ctrl_w);
+            ui.set_min_height(row_h);
+            body(ui, ctrl_w);
+        });
+    });
 }
 
 /// Standalone tinted banner card with a crisp left accent stripe for contextual guidance.
@@ -458,24 +573,83 @@ pub fn banner_callout(
         .rect_filled(stripe, CornerRadius::same(2), accent);
 }
 
-/// Recessed KPI stat tile with a small muted label over a crisp value block.
-pub fn kpi_tile(ui: &mut egui::Ui, width: f32, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+/// Fixed-height recessed KPI stat tile so sibling tiles share identical top/bottom edges
+/// and consistent internal baselines regardless of font metrics or inline actions.
+pub fn kpi_tile(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    label: &str,
+    help: Option<&str>,
+    header_extra: impl FnOnce(&mut egui::Ui),
+    value: impl FnOnce(&mut egui::Ui),
+    subtitle: &str,
+) {
     let p = palette(ui);
-    let inner_w = (width - 26.0).max(60.0);
+    // Account for 12px horizontal margin + 1px stroke on each side (26px total) and
+    // 8px vertical margin + 1px stroke on each side (18px total).
+    let inner_w = (size.x - 26.0).max(60.0);
+    let inner_h = (size.y - 18.0).max(40.0);
     egui::Frame::new()
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_MD)
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(semibold(label).size(10.5).color(p.fg_muted));
-                body(ui);
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, inner_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    // Line 1: fixed-height header row (label + optional help + optional action)
+                    kpi_row(ui, inner_w, 16.0, |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().interact_size.y = 16.0;
+                        ui.spacing_mut().button_padding = Vec2::new(4.0, 0.0);
+                        ui.label(
+                            semibold(label)
+                                .size(10.0)
+                                .color(p.fg_muted)
+                                .extra_letter_spacing(0.5),
+                        );
+                        if let Some(tip) = help {
+                            help_badge(ui, tip);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            header_extra(ui);
+                        });
+                    });
+
+                    // Line 2: fixed-height primary value row
+                    kpi_row(ui, inner_w, 20.0, value);
+
+                    // Line 3: fixed-height muted subtitle row
+                    kpi_row(ui, inner_w, 14.0, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(subtitle)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
         });
+}
+
+fn kpi_row(ui: &mut egui::Ui, width: f32, height: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let (_, rect) = ui.allocate_space(Vec2::new(width, height));
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    add_contents(&mut row_ui);
 }
 
 /// Soft tinted status pill (dot + label) for the pinned top bar.
@@ -485,36 +659,56 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: Optio
         color.r(),
         color.g(),
         color.b(),
-        if dark { 28 } else { 20 },
+        if dark { 32 } else { 22 },
     );
     let stroke = Color32::from_rgba_unmultiplied(
         color.r(),
         color.g(),
         color.b(),
-        if dark { 80 } else { 68 },
+        if dark { 52 } else { 44 },
     );
 
     let max_pill_w = ui.available_width().max(48.0);
-    let max_label_w = (max_pill_w - 36.0).max(24.0);
+    let pad_x = 10.0;
+    let dot_r = 3.2;
+    let dot_w = 7.0;
+    let gap = 6.0;
+    let max_text_w = (max_pill_w - pad_x * 2.0 - dot_w - gap).max(24.0);
 
-    let resp = egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(ROUND_PILL)
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.set_max_width((max_pill_w - 22.0).max(32.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.2, color);
-                ui.scope(|ui| {
-                    ui.set_max_width(max_label_w);
-                    ui.add(egui::Label::new(semibold(text).size(12.0).color(color)).truncate());
-                });
-            });
-        })
-        .response;
+    let font_id = FontId::new(12.0, semibold_family());
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(font_id, color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+
+    let pill_w = (pad_x * 2.0 + dot_w + gap + galley.size().x).min(max_pill_w);
+    let pill_h = (galley.size().y + 8.0).max(24.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            ROUND_PILL,
+            fill,
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let dot_center = egui::pos2(rect.min.x + pad_x + dot_w * 0.5, rect.center().y);
+        painter.circle_filled(dot_center, dot_r, color);
+        let text_pos = egui::pos2(
+            rect.min.x + pad_x + dot_w + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, color);
+    }
 
     if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
@@ -543,7 +737,7 @@ pub fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Re
             enabled,
             egui::Button::new(semibold(label).size(13.0).color(text_color))
                 .corner_radius(ROUND_MD)
-                .min_size(Vec2::new(124.0, 32.0)),
+                .min_size(Vec2::new(118.0, 30.0)),
         )
     })
     .inner
@@ -555,7 +749,7 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).size(13.0).color(p.fg_primary))
             .corner_radius(ROUND_MD)
-            .min_size(Vec2::new(0.0, 32.0)),
+            .min_size(Vec2::new(0.0, 30.0)),
     )
 }
 
@@ -583,11 +777,12 @@ pub fn segmented<T: PartialEq + Copy>(
                             ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
                             let w = &mut ui.style_mut().visuals.widgets;
                             let active_bg = if dark { p.bg_input_active } else { p.bg_card };
+                            let active_border = if dark { p.border_hover } else { p.border };
                             let (bg, hover, stroke, fg) = if selected {
                                 (
                                     active_bg,
                                     active_bg,
-                                    Stroke::new(1.0, p.border),
+                                    Stroke::new(1.0, active_border),
                                     p.fg_primary,
                                 )
                             } else {
