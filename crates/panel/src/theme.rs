@@ -573,27 +573,45 @@ pub fn banner_callout(
         .rect_filled(stripe, CornerRadius::same(2), accent);
 }
 
+pub const KPI_HEIGHT: f32 = 70.0;
+pub const KPI_GAP: f32 = 8.0;
+
+#[derive(Default)]
+pub struct KpiTile<'a> {
+    pub label: &'a str,
+    pub help: Option<&'a str>,
+    pub marker: Option<Color32>,
+    pub subtitle: Option<&'a str>,
+    pub header_height: f32,
+}
+
+/// Shared value typography for Audio and Diagnostics KPI cards.
+pub fn kpi_value(text: impl Into<String>, color: Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .monospace()
+        .strong()
+        .size(12.5)
+        .color(color)
+}
+
 /// Fixed-height recessed KPI stat tile so sibling tiles share identical top/bottom edges
 /// and consistent internal baselines regardless of font metrics or inline actions.
 pub fn kpi_tile(
     ui: &mut egui::Ui,
     size: Vec2,
-    label: &str,
-    help: Option<&str>,
+    tile: KpiTile<'_>,
     header_extra: impl FnOnce(&mut egui::Ui),
     value: impl FnOnce(&mut egui::Ui),
-    subtitle: &str,
-) {
+) -> egui::Response {
     let p = palette(ui);
-    // Account for 12px horizontal margin + 1px stroke on each side (26px total) and
-    // 8px vertical margin + 1px stroke on each side (18px total).
-    let inner_w = (size.x - 26.0).max(60.0);
-    let inner_h = (size.y - 18.0).max(40.0);
+    // Shared 8px horizontal / 7px vertical padding, plus the 1px frame stroke.
+    let inner_w = (size.x - 18.0).max(60.0);
+    let inner_h = (size.y - 16.0).max(40.0);
     egui::Frame::new()
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(ROUND_MD)
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(8, 7))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, inner_h),
@@ -601,20 +619,23 @@ pub fn kpi_tile(
                 |ui| {
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
                     ui.spacing_mut().item_spacing.y = 2.0;
 
                     // Line 1: fixed-height header row (label + optional help + optional action)
-                    kpi_row(ui, inner_w, 16.0, |ui| {
+                    kpi_row(ui, inner_w, tile.header_height.max(16.0), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().interact_size.y = 16.0;
                         ui.spacing_mut().button_padding = Vec2::new(4.0, 0.0);
-                        ui.label(
-                            semibold(label)
-                                .size(10.0)
-                                .color(p.fg_muted)
-                                .extra_letter_spacing(0.5),
+                        if let Some(color) = tile.marker {
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.5, color);
+                        }
+                        ui.add(
+                            egui::Label::new(semibold(tile.label).size(10.0).color(p.fg_muted))
+                                .wrap(),
                         );
-                        if let Some(tip) = help {
+                        if let Some(tip) = tile.help {
                             help_badge(ui, tip);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -626,20 +647,23 @@ pub fn kpi_tile(
                     kpi_row(ui, inner_w, 20.0, value);
 
                     // Line 3: fixed-height muted subtitle row
-                    kpi_row(ui, inner_w, 14.0, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(subtitle)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(p.fg_muted),
-                            )
-                            .truncate(),
-                        );
-                    });
+                    if let Some(subtitle) = tile.subtitle {
+                        kpi_row(ui, inner_w, 14.0, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(subtitle)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.fg_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
                 },
             );
-        });
+        })
+        .response
 }
 
 fn kpi_row(ui: &mut egui::Ui, width: f32, height: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -816,4 +840,51 @@ pub fn segmented<T: PartialEq + Copy>(
             });
         });
     changed
+}
+
+#[cfg(test)]
+mod kpi_tests {
+    use super::*;
+
+    #[test]
+    fn cards_keep_the_same_size_with_subtitles_and_wrapped_headers() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (label, subtitle, marker, header_height) in [
+                    ("MODE", Some("48000 Hz"), None, 16.0),
+                    ("ENGINE", None, Some(DARK.info), 16.0),
+                    ("INPUT SYNC BUFFER", None, Some(DARK.warning), 28.0),
+                ] {
+                    let response = kpi_tile(
+                        ui,
+                        Vec2::new(112.0, KPI_HEIGHT),
+                        KpiTile {
+                            label,
+                            subtitle,
+                            marker,
+                            header_height,
+                            help: None,
+                        },
+                        |_| {},
+                        |ui| {
+                            ui.label(kpi_value("3.00 ms", DARK.fg_primary));
+                        },
+                    );
+                    assert!(
+                        (response.rect.width() - 112.0).abs() <= 0.5,
+                        "{label}: {:?}",
+                        response.rect
+                    );
+                    assert!(
+                        (response.rect.height() - KPI_HEIGHT).abs() <= 0.5,
+                        "{label}: {:?}",
+                        response.rect
+                    );
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 }

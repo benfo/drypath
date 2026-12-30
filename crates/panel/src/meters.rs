@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use drypath_common::DriverStatus;
-use eframe::egui::{self, Stroke};
+use eframe::egui;
 
 use crate::theme;
 
@@ -495,7 +495,7 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
     ui.add_space(8.0);
     let show_drift = has_input && (drift_ms > 0.001 || status.drift_compensation_active);
     let cols = if show_drift { 4 } else { 3 };
-    let gap = 8.0;
+    let gap = theme::KPI_GAP;
     let tile_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(96.0);
     // Reserve the same label height in every tile when the sync label wraps.
     let header_height = if show_drift {
@@ -504,7 +504,7 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
                 "INPUT SYNC BUFFER".to_owned(),
                 egui::FontId::new(10.0, theme::semibold_family()),
                 p.fg_muted,
-                (tile_w - 16.0 - 12.0).max(60.0),
+                (tile_w - 18.0 - 12.0).max(60.0),
             )
             .size()
             .y
@@ -568,49 +568,23 @@ fn draw_latency_kpi_tile(
     value_color: egui::Color32,
     header_height: f32,
 ) {
-    let p = theme::palette(ui);
-    let inner_w = (width - 18.0).max(60.0);
-    egui::Frame::new()
-        .fill(p.bg_elevated)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(theme::ROUND_MD)
-        .inner_margin(egui::Margin::symmetric(8, 7))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(inner_w, header_height),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if let Some(color) = swatch {
-                            let (dot, _) =
-                                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.5, color);
-                        }
-                        ui.add(
-                            egui::Label::new(theme::semibold(label).size(10.0).color(p.fg_muted))
-                                .wrap(),
-                        );
-                    },
-                );
-                ui.label(
-                    egui::RichText::new(format!("{ms:.2} ms"))
-                        .monospace()
-                        .strong()
-                        .size(12.5)
-                        .color(value_color),
-                );
-            });
-        })
-        .response
-        .on_hover_text(if label == "INPUT SYNC BUFFER" {
-            "Keeps separate input and output devices in sync."
-        } else {
-            label
-        });
+    let response = theme::kpi_tile(
+        ui,
+        egui::vec2(width, theme::KPI_HEIGHT),
+        theme::KpiTile {
+            label,
+            marker: swatch,
+            header_height,
+            ..Default::default()
+        },
+        |_| {},
+        |ui| {
+            ui.label(theme::kpi_value(format!("{ms:.2} ms"), value_color));
+        },
+    );
+    if label == "INPUT SYNC BUFFER" {
+        response.on_hover_text("Keeps separate input and output devices in sync.");
+    }
 }
 
 #[cfg(test)]

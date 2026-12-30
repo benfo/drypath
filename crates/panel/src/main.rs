@@ -718,8 +718,7 @@ impl DryPathPanelApp {
 
         theme::section_with_meta(ui, "Live Status", live_meta.as_deref(), None, |ui| {
             if let Some(status) = self.status.clone() {
-                const KPI_GAP: f32 = 10.0;
-                const KPI_HEIGHT: f32 = 68.0;
+                use theme::{KPI_GAP, KPI_HEIGHT};
                 let avail_w = ui.available_width();
                 let tile_w = ((avail_w - KPI_GAP * 2.0) / 3.0).floor().max(116.0);
                 let last_tile_w = (avail_w - KPI_GAP * 2.0 - tile_w * 2.0).max(tile_w);
@@ -736,7 +735,7 @@ impl DryPathPanelApp {
                 let mode_size = if status.fallback_reason.is_some() {
                     11.5
                 } else {
-                    15.0
+                    12.5
                 };
                 let mode_color = if status.fallback_reason.is_some() {
                     p.warning
@@ -780,48 +779,50 @@ impl DryPathPanelApp {
                     theme::kpi_tile(
                         ui,
                         egui::vec2(tile_w, KPI_HEIGHT),
-                        "MODE",
-                        None,
+                        theme::KpiTile {
+                            label: "MODE",
+                            subtitle: Some(&mode_sub),
+                            ..Default::default()
+                        },
                         |_| {},
                         |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&mode_val)
-                                        .monospace()
+                                    theme::kpi_value(&mode_val, mode_color)
                                         .size(mode_size)
                                         .color(mode_color),
                                 )
                                 .truncate(),
                             );
                         },
-                        &mode_sub,
                     );
 
                     theme::kpi_tile(
                         ui,
                         egui::vec2(tile_w, KPI_HEIGHT),
-                        lat_title,
-                        None,
+                        theme::KpiTile {
+                            label: lat_title,
+                            subtitle: Some(&lat_sub),
+                            ..Default::default()
+                        },
                         |_| {},
                         |ui| {
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&lat_val)
-                                        .monospace()
-                                        .size(15.0)
-                                        .color(p.fg_primary),
-                                )
-                                .truncate(),
+                                egui::Label::new(theme::kpi_value(&lat_val, p.fg_primary))
+                                    .truncate(),
                             );
                         },
-                        &lat_sub,
                     );
 
                     theme::kpi_tile(
                         ui,
                         egui::vec2(last_tile_w, KPI_HEIGHT),
-                        "DROPOUTS",
-                        Some(HELP_DROPOUTS),
+                        theme::KpiTile {
+                            label: "DROPOUTS",
+                            help: Some(HELP_DROPOUTS),
+                            subtitle: Some(xrun_sub),
+                            ..Default::default()
+                        },
                         |ui| {
                             if status.xruns > 0
                                 && ui
@@ -841,14 +842,8 @@ impl DryPathPanelApp {
                             }
                         },
                         |ui| {
-                            ui.label(
-                                egui::RichText::new(status.xruns.to_string())
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(xrun_color),
-                            );
+                            ui.label(theme::kpi_value(status.xruns.to_string(), xrun_color));
                         },
-                        xrun_sub,
                     );
                 });
             } else {
