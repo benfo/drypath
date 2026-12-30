@@ -234,7 +234,7 @@ fn worker_main(
                                 // saving; rewrite config.toml from the panel so profiles aren't lost.
                                 match save_config(&cfg) {
                                     Ok(()) => Err(
-                                        "Saved profiles to config.toml, but the running driver DLL is an older build — rebuild release & restart the host app.".to_string()
+                                        "Saved profiles to config.toml. The host is using an older driver. Update DryPath and restart the host app.".to_string()
                                     ),
                                     Err(err) => Err(format!(
                                         "Running driver DLL is outdated and fallback save failed: {err}"
@@ -266,7 +266,7 @@ fn worker_main(
                             &event_tx,
                             &ctx,
                             PanelEvent::ApplyResult(Ok(
-                                "Settings saved — changes apply the next time an audio app loads DryPath."
+                                "Settings saved. Changes apply the next time an audio app loads DryPath."
                                     .to_string(),
                             )),
                         ),

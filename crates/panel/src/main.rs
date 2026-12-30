@@ -41,7 +41,7 @@ const GRID_COL_GAP: f32 = 12.0;
 const GRID_ROW_GAP: f32 = 8.0;
 const SECTION_GAP: f32 = 12.0;
 
-const OFFLINE_STATUS_MSG: &str = "No audio app connected — saved settings apply on next launch.";
+const OFFLINE_STATUS_MSG: &str = "No audio app connected. Saved settings apply on next launch.";
 
 const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads DryPath.";
 const HELP_AUDIO_MODE: &str = "Shared lets other Windows apps play sound at the same time. Exclusive gives your audio app direct access for the lowest latency, muting other apps while active.";
@@ -456,7 +456,7 @@ impl DryPathPanelApp {
                                 (
                                     format!("Fallback · {host}"),
                                     p.warning,
-                                    "Fell back to Shared Mode — see the notice below Setup for details.",
+                                    "Fell back to Shared Mode. See the notice below Setup for details.",
                                 )
                             } else if status.streaming {
                                 (

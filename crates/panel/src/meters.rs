@@ -362,7 +362,7 @@ pub fn draw_ring_fill_gauge(ui: &mut egui::Ui, fill_ratio: f32, target_ratio: f3
         let tooltip = if active {
             if target > 0.01 {
                 format!(
-                    "Input buffer fill: {:.0}% (target {:.0}% — {health_word}).\nKeeps separate input and output devices smoothly in sync; staying near the tick mark is healthy.",
+                    "Input buffer fill: {:.0}% (target {:.0}%, {health_word}).\nKeeps separate input and output devices smoothly in sync. Staying near the tick mark is healthy.",
                     fill * 100.0,
                     target * 100.0
                 )
@@ -478,7 +478,7 @@ pub fn draw_latency_breakdown_bar(ui: &mut egui::Ui, status: &DriverStatus, has_
 
     let tooltip = if has_input {
         format!(
-            "Total Round-Trip: {total_ms:.2} ms\nOutput — Windows Engine: {:.2} ms  |  Buffer: {:.2} ms\nInput — Windows Engine: {:.2} ms  |  Buffer: {:.2} ms\nSync Buffer: {:.2} ms",
+            "Total Round-Trip: {total_ms:.2} ms\nOutput: {:.2} ms Windows engine + {:.2} ms buffer\nInput: {:.2} ms Windows engine + {:.2} ms buffer\nSync Buffer: {:.2} ms",
             status.output_engine_latency_ms,
             status.output_buffer_latency_ms,
             status.input_engine_latency_ms,

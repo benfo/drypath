@@ -101,7 +101,7 @@ pub fn evaluate_loopback_hint(
         Some(LoopbackHint {
             severity: AdviceSeverity::Info,
             title: "Desktop Audio Loopback (Shared Mode)".to_string(),
-            message: "Records Windows audio playing through the selected output device — no virtual audio cable needed. Mute track input monitoring in your DAW if you can already hear that device directly.".to_string(),
+            message: "Records Windows audio playing through the selected output device without a virtual audio cable. Mute track input monitoring in your DAW if you can already hear that device directly.".to_string(),
             same_device: false,
             suggest_shared: false,
         })
