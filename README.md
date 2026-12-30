@@ -12,6 +12,8 @@ A free, low-latency, hardware-agnostic Windows ASIO driver written in Rust. It t
 
 ## Download & Install
 
+While an application has initialized DryPath, a system tray icon provides quick access to the control panel. Left-click the icon to open or focus the panel, or use its right-click menu. Closing the panel leaves audio running; the tray icon disappears when the last host releases the driver, including after a host crash. The tray does not run at Windows startup, and the panel can still be opened manually at any time.
+
 1. Download **`DryPath-0.1.0-Setup.exe`** from the [Releases](https://github.com/benfo/drypath/releases) page (or [benfourie.com/drypath](https://benfourie.com/drypath)).
 2. Run the installer — it installs `DryPath.dll` and `DryPathPanel.exe` to `C:\Program Files\DryPath\`, registers the 64-bit ASIO driver automatically, and adds **DryPath Control Panel** to the Start Menu.
 3. Open your DAW or music app and select **DryPath** as your ASIO device.

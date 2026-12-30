@@ -28,6 +28,7 @@ cargo build --release --workspace
 
 ## Future Roadmap (`v0.2+`)
 
-- [ ] **System Tray Companion:** Lightweight tray icon (`tray-icon`) showing Shared/Exclusive/Standby state with 1-click mode toggle and force-release.
+- [x] **System Tray Access:** One lightweight native tray companion while drivers are initialized, click-to-open panel access, and cleanup after the last host releases the driver or crashes.
+- [ ] **Additional Tray Controls:** Shared/Exclusive/Standby status, mode toggle, and force-release.
 - [ ] **Optional TUI Mode:** Optional `--tui` flag (`ratatui`) sharing `crates/common`.
 - [ ] **Authenticode Code Signing:** Signed installer and driver binaries to eliminate Windows SmartScreen warnings.

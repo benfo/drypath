@@ -6,6 +6,8 @@ pub mod ipc;
 #[cfg(windows)]
 pub mod pipe_client;
 #[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
 pub mod win_com;
 
 pub use config::{

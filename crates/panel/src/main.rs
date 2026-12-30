@@ -8,6 +8,7 @@ mod icon;
 mod meters;
 mod test_tone;
 mod theme;
+mod tray;
 
 use std::time::Duration;
 
@@ -125,6 +126,12 @@ fn focus_existing_instance() -> bool {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("--tray-host") {
+        if let Some(pid) = std::env::args().nth(2).and_then(|pid| pid.parse().ok()) {
+            return tray::run(pid).map_err(|err| eframe::Error::AppCreation(Box::new(err)));
+        }
+        return Ok(());
+    }
     if focus_existing_instance() {
         return Ok(());
     }

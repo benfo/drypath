@@ -50,6 +50,7 @@ struct AllocatedChannel {
 
 struct DriverState {
     initialized: bool,
+    tray_host: Option<drypath_common::tray::TrayHost>,
     sys_handle: usize,
     host_name: Option<String>,
     /// Complete persisted configuration including all per-host profiles (`config.toml`).
@@ -80,6 +81,7 @@ impl DriverState {
         let buffer_size = config.buffer_frames as i32;
         Self {
             initialized: false,
+            tray_host: None,
             sys_handle: 0,
             host_name,
             stored_config,
@@ -263,6 +265,27 @@ fn launch_or_focus_control_panel() -> Result<(), String> {
         "Could not launch {PANEL_EXE_NAME} ({})",
         last_err.unwrap_or_else(|| "executable not found next to DryPath.dll or in PATH".to_string())
     ))
+}
+
+/// Best effort: a missing panel must never prevent the ASIO driver from working.
+fn launch_tray() -> bool {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    for candidate in panel_exe_candidates() {
+        if candidate.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !candidate.exists() {
+            continue;
+        }
+        if Command::new(candidate)
+            .args(["--tray-host", &std::process::id().to_string()])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 struct DriverIpcHandler {
@@ -823,6 +846,7 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
             }
             Err(err) => {
                 state.initialized = false;
+                state.tray_host = None;
                 state.set_error(err);
                 return ASIO_FALSE;
             }
@@ -900,6 +924,14 @@ unsafe extern "system" fn asio_init(this: *mut c_void, sys_handle: *mut c_void) 
         }
 
         state.initialized = true;
+        if state.tray_host.is_none()
+            && let Ok(host) = drypath_common::tray::TrayHost::new()
+        {
+            state.tray_host = Some(host);
+            if !launch_tray() {
+                state.tray_host = None;
+            }
+        }
         let watched = state.watched_endpoints();
         let msg_cb = state.callbacks.and_then(|c| c.asio_message);
         drop(state);
