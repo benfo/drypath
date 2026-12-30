@@ -1452,7 +1452,85 @@ impl DryPathPanelApp {
         );
     }
 
+    fn diagnostics_report(&self) -> String {
+        let status = self.status.as_ref();
+        // Read saved settings so unsaved edits or another profile's editor values
+        // aren't reported as the connected host's requested settings.
+        let saved = load_config();
+        let scope = match status {
+            Some(s) => s.active_host.as_deref().or(s.active_profile.as_deref()),
+            None => self.editing_profile.as_deref(),
+        };
+        let (config, profile) = saved.resolve_for_host(scope);
+        let host = match status {
+            Some(s) => s.active_host.as_deref().unwrap_or("Unknown"),
+            None => "Not connected",
+        };
+        let input = self.selected_device_label(
+            EndpointDirection::Input,
+            config.input_device_id.as_deref(),
+        );
+        let output = self.selected_device_label(
+            EndpointDirection::Output,
+            config.output_device_id.as_deref(),
+        );
+        let mut report = format!(
+            "DryPath diagnostics\nPanel version: {}\nASIO host: {host}\n\n\
+             Saved settings ({})\nInput: {input}\nOutput: {output}\n\
+             Requested mode: {:?}\nRequested sample rate: {} Hz\nRequested buffer: {} frames\n",
+            env!("CARGO_PKG_VERSION"),
+            profile.as_deref().unwrap_or("Global defaults"),
+            config.mode,
+            config.sample_rate,
+            config.buffer_frames,
+        );
+
+        if let Some(s) = status {
+            let stream = if s.exclusive_released_for_idle {
+                "Idle (exclusive device released)"
+            } else if s.streaming {
+                "Streaming"
+            } else {
+                "Stopped"
+            };
+            let fallback = match s.fallback_reason {
+                Some(ExclusiveFallbackReason::DeviceInUse) => "Output device in use",
+                Some(ExclusiveFallbackReason::ExclusiveNotAllowed) => {
+                    "Exclusive mode disabled in Windows"
+                }
+                Some(ExclusiveFallbackReason::LoopbackRequiresShared) => {
+                    "Loopback on the output device requires Shared mode"
+                }
+                None => "None",
+            };
+            report.push_str(&format!(
+                "\nDriver status\nStream: {stream}\nNegotiated mode: {:?}\nSample rate: {} Hz\n\
+                 Buffer period: {} frames\nInput latency: {:.2} ms\nOutput latency: {:.2} ms\n\
+                 Dropouts: {}\nFallback: {fallback}\n",
+                s.negotiated_mode,
+                s.sample_rate,
+                s.actual_period_frames,
+                s.input_latency_ms,
+                s.output_latency_ms,
+                s.xruns,
+            ));
+        } else {
+            report.push_str("\nDriver status unavailable while offline.\n");
+        }
+        report
+    }
+
     fn render_diagnostics_tab(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        if theme::secondary_button(ui, "Copy diagnostics")
+            .on_hover_text("Copy saved audio settings and available driver status to the clipboard")
+            .clicked()
+        {
+            ui.ctx().copy_text(self.diagnostics_report());
+            self.status_message = "Diagnostics copied to clipboard.".to_string();
+            self.status_is_error = false;
+        }
+        ui.add_space(SECTION_GAP);
+
         let has_input = parse_input_source(self.editor.input_device_id.as_deref()).is_enabled()
             || self
                 .status

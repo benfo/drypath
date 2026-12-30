@@ -4,6 +4,7 @@ All notable changes to **DryPath** are documented in this file.
 
 ## [Unreleased]
 
+- Add a Copy diagnostics button for sharing saved audio settings and driver status in bug reports.
 - Add a lightweight system tray companion while a host has initialized the driver, with click-to-open control panel access, one icon across hosts, and automatic cleanup after the last host releases the driver or crashes.
 
 ## [0.1.0] - 2026-12-29
