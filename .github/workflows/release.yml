@@ -59,7 +59,7 @@ jobs:
             $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $bin))
             Write-Host "$bin -> Product=$($info.ProductName) Version=$($info.ProductVersion) Desc=$($info.FileDescription)"
             if ($info.ProductName -ne "DryPath") {
-              throw "Unexpected ProductName for $bin: $($info.ProductName)"
+              throw "Unexpected ProductName for ${bin}: $($info.ProductName)"
             }
           }
 
