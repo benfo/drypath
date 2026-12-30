@@ -78,7 +78,7 @@ pub fn evaluate_loopback_hint(
     if same_device {
         let is_excl = config.mode == AudioMode::Exclusive;
         let message = if is_excl {
-            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so DryPath Audio will run in Shared Mode automatically."
+            "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop. Windows requires Shared Mode for same-device loopback, so DryPath will run in Shared Mode automatically."
         } else {
             "Loopback and Output use the same playback device. Turn off track input monitoring in your DAW to prevent an audio feedback loop."
         };

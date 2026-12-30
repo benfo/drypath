@@ -42,7 +42,7 @@ const SECTION_GAP: f32 = 12.0;
 
 const OFFLINE_STATUS_MSG: &str = "No audio app connected — saved settings apply on next launch.";
 
-const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads DryPath Audio.";
+const HELP_PROFILE: &str = "Save separate audio settings for individual apps (e.g. reaper.exe). Profiles apply automatically when that app loads DryPath.";
 const HELP_AUDIO_MODE: &str = "Shared lets other Windows apps play sound at the same time. Exclusive gives your audio app direct access for the lowest latency, muting other apps while active.";
 const HELP_INPUT_DEVICE: &str = "Choose a microphone or audio interface to record, or pick Desktop Audio (Loopback) to capture sound playing from other Windows apps.";
 const HELP_BUFFER_SIZE: &str = "Smaller buffers reduce audio delay (latency), but too small can cause clicks or crackles. Increase Buffer Size if you hear dropouts.";
@@ -470,7 +470,7 @@ impl DryPathPanelApp {
                                 ui,
                                 "Offline",
                                 p.fg_muted,
-                                Some("Waiting for a music app or DAW to select DryPath Audio."),
+                                Some("Waiting for a music app or DAW to select DryPath."),
                             );
                         }
 
@@ -857,7 +857,7 @@ impl DryPathPanelApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "Waiting for a music app or DAW to select DryPath Audio.",
+                                    "Waiting for a music app or DAW to select DryPath.",
                                 )
                                 .size(13.0)
                                 .color(p.fg_muted),
@@ -1473,7 +1473,7 @@ impl DryPathPanelApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "Open a music app using DryPath Audio to inspect how your total latency is split.",
+                                "Open a music app using DryPath to inspect how your total latency is split.",
                             )
                             .size(12.5)
                             .color(p.fg_muted),
@@ -1772,7 +1772,7 @@ impl DryPathPanelApp {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!(
-                        "DryPath Audio v{} · GPL-3.0-or-later",
+                        "DryPath v{} · GPL-3.0-or-later",
                         env!("CARGO_PKG_VERSION")
                     ))
                     .size(11.5)
@@ -2024,7 +2024,7 @@ mod layout_tests {
             meter_out: MeterState::default(),
             test_tone: TestTonePlayer::new(),
             test_tone_error: None,
-            status_message: "Saved to C:\\Users\\example\\AppData\\Roaming\\drypath-audio\\config.toml (takes effect on next DAW launch).".to_string(),
+            status_message: "Saved to C:\\Users\\example\\AppData\\Roaming\\drypath\\config.toml (takes effect on next DAW launch).".to_string(),
             status_is_error: false,
             dirty: true,
             tuning_default_open: true,

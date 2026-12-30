@@ -104,7 +104,7 @@ fn build_panel_res(ico: &[u8], version: &str) -> Vec<u8> {
     let ver_block = build_vs_version_info(
         version,
         VFT_APP,
-        "DryPath Audio Control Panel",
+        "DryPath Control Panel",
         "DryPathPanel",
         "DryPathPanel.exe",
     );
@@ -194,16 +194,16 @@ fn build_vs_version_info(
     fixed.extend_from_slice(&0u32.to_le_bytes());
 
     let strings = vec![
-        build_string_entry("CompanyName", "DryPath Audio"),
+        build_string_entry("CompanyName", "DryPath"),
         build_string_entry("FileDescription", file_description),
         build_string_entry("FileVersion", &file_ver_dotted),
         build_string_entry("InternalName", internal_name),
         build_string_entry(
             "LegalCopyright",
-            "Copyright (C) DryPath Audio Contributors. Licensed under GPL-3.0-or-later.",
+            "Copyright (C) DryPath Contributors. Licensed under GPL-3.0-or-later.",
         ),
         build_string_entry("OriginalFilename", original_filename),
-        build_string_entry("ProductName", "DryPath Audio"),
+        build_string_entry("ProductName", "DryPath"),
         build_string_entry("ProductVersion", version),
     ];
     let string_table = build_version_node("040904b0", 1, 0, &[], &strings);

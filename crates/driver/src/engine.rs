@@ -1,4 +1,4 @@
-//! Real-time MMCSS-prioritized WASAPI audio engine for DryPath Audio.
+//! Real-time MMCSS-prioritized WASAPI audio engine for DryPath.
 //!
 //! Hot-path invariants:
 //! - No heap allocations inside the render or capture callbacks.

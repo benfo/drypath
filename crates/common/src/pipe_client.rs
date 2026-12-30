@@ -25,7 +25,7 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
-    /// Connects to the default DryPath Audio driver Named Pipe (`PIPE_NAME`).
+    /// Connects to the default DryPath driver Named Pipe (`PIPE_NAME`).
     pub fn connect(timeout_ms: u32) -> io::Result<Self> {
         Self::connect_to(PIPE_NAME, timeout_ms)
     }
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn connect_nonexistent_pipe_returns_not_found() {
-        let err = IpcClient::connect_to(r"\\.\pipe\drypath-audio-does-not-exist-test", 50)
+        let err = IpcClient::connect_to(r"\\.\pipe\drypath-does-not-exist-test", 50)
             .err()
             .expect("expected error for missing pipe");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

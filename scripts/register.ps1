@@ -40,6 +40,6 @@ if ($proc.ExitCode -ne 0) {
     Write-Error "regsvr32 failed with exit code $($proc.ExitCode)."
 }
 
-Write-Host "Successfully registered DryPath Audio."
-Get-ItemProperty "HKLM:\SOFTWARE\ASIO\DryPath Audio" | Format-List CLSID, Description
+Write-Host "Successfully registered DryPath."
+Get-ItemProperty "HKLM:\SOFTWARE\ASIO\DryPath" | Format-List CLSID, Description
 Get-ItemProperty "HKLM:\SOFTWARE\Classes\CLSID\{B739A8BE-E19B-41D2-8935-8644125B2209}\InprocServer32" | Format-List "(default)", ThreadingModel

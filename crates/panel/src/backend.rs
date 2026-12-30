@@ -266,7 +266,7 @@ fn worker_main(
                             &event_tx,
                             &ctx,
                             PanelEvent::ApplyResult(Ok(
-                                "Settings saved — changes apply the next time an audio app loads DryPath Audio."
+                                "Settings saved — changes apply the next time an audio app loads DryPath."
                                     .to_string(),
                             )),
                         ),

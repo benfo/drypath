@@ -5,7 +5,7 @@
 
 use eframe::egui;
 
-/// Renders the DryPath Audio app icon at `size x size` pixels (straight-alpha RGBA8) using
+/// Renders the DryPath app icon at `size x size` pixels (straight-alpha RGBA8) using
 /// 4x4 supersampled signed-distance fields.
 pub fn render_rgba(size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];

@@ -26,7 +26,7 @@ fn main() {
     let res = build_version_res(
         &version,
         VFT_DLL,
-        "DryPath Audio ASIO Driver",
+        "DryPath ASIO Driver",
         "DryPath",
         "DryPath.dll",
     );
@@ -166,16 +166,16 @@ fn build_vs_version_info(
     fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
 
     let strings = vec![
-        build_string_entry("CompanyName", "DryPath Audio"),
+        build_string_entry("CompanyName", "DryPath"),
         build_string_entry("FileDescription", file_description),
         build_string_entry("FileVersion", &file_ver_dotted),
         build_string_entry("InternalName", internal_name),
         build_string_entry(
             "LegalCopyright",
-            "Copyright (C) DryPath Audio Contributors. Licensed under GPL-3.0-or-later.",
+            "Copyright (C) DryPath Contributors. Licensed under GPL-3.0-or-later.",
         ),
         build_string_entry("OriginalFilename", original_filename),
-        build_string_entry("ProductName", "DryPath Audio"),
+        build_string_entry("ProductName", "DryPath"),
         build_string_entry("ProductVersion", version),
     ];
     let string_table = build_version_node("040904b0", 1, 0, &[], &strings);

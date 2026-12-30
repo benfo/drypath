@@ -1,12 +1,12 @@
-; DryPath Audio — Windows 64-bit Installer (Inno Setup 6)
-; Compiles with: iscc /DMyAppVersion=0.1.0 installer\DryPathAudio.iss
+; DryPath — Windows 64-bit Installer (Inno Setup 6)
+; Compiles with: iscc /DMyAppVersion=0.1.0 installer\DryPath.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
 
-#define MyAppName "DryPath Audio"
-#define MyAppPublisher "DryPath Audio"
+#define MyAppName "DryPath"
+#define MyAppPublisher "DryPath"
 #define MyAppURL "https://benfourie.com/drypath"
 #define MyRepoURL "https://github.com/benfo/drypath"
 #define MyPanelExeName "DryPathPanel.exe"
@@ -29,7 +29,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=DryPathAudio-{#MyAppVersion}-Setup
+OutputBaseFilename=DryPath-{#MyAppVersion}-Setup
 SetupIconFile=..\crates\panel\assets\DryPathPanel.ico
 UninstallDisplayIcon={app}\{#MyPanelExeName}
 UninstallDisplayName={#MyAppName}

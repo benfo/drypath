@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" role="img" aria-labelledby="title desc">
-  <title id="title">DryPath Audio Architecture</title>
+  <title id="title">DryPath Architecture</title>
   <desc id="desc">Two-process Windows ASIO driver architecture separating the real-time WASAPI audio engine in DryPath.dll from the out-of-process DryPathPanel.exe control panel.</desc>
 
   <defs>
@@ -42,7 +42,7 @@
   <rect x="0.5" y="0.5" width="959" height="469" rx="14" fill="#f7f7f9" stroke="#e2e2e8"/>
 
   <!-- Header -->
-  <text x="28" y="33" class="sans" font-size="16" font-weight="700" fill="#18181c">DryPath Audio Architecture</text>
+  <text x="28" y="33" class="sans" font-size="16" font-weight="700" fill="#18181c">DryPath Architecture</text>
   <text x="28" y="50" class="sans" font-size="11.5" fill="#737380">Direct-to-WASAPI Windows ASIO driver with out-of-process UI</text>
 
   <!-- Legend -->
@@ -157,7 +157,7 @@
   <rect x="38" y="334" width="24" height="24" rx="6" fill="#f1f1f5"/>
   <path d="M 45 341 L 52 341 L 55 344 L 55 352 L 45 352 Z" fill="none" stroke="#5e5e6c" stroke-width="1.4" stroke-linejoin="round"/>
   <text x="70" y="350" class="mono" font-size="12.5" font-weight="700" fill="#18181c">config.toml</text>
-  <text x="38" y="373" class="mono" font-size="9.5" fill="#737380">%APPDATA%\drypath-audio</text>
+  <text x="38" y="373" class="mono" font-size="9.5" fill="#737380">%APPDATA%\drypath</text>
   <rect x="38" y="384" width="172" height="21" rx="6" fill="#f5f5f8"/>
   <text x="48" y="398" class="sans" font-size="10" fill="#484852">Global Defaults</text>
   <rect x="38" y="410" width="172" height="21" rx="6" fill="#f5f5f8"/>

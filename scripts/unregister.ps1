@@ -40,4 +40,4 @@ if ($proc.ExitCode -ne 0) {
     Write-Error "regsvr32 /u failed with exit code $($proc.ExitCode)."
 }
 
-Write-Host "Successfully unregistered DryPath Audio."
+Write-Host "Successfully unregistered DryPath."

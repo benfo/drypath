@@ -1,4 +1,4 @@
-//! `IASIO` COM object implementation for DryPath Audio backed by the direct WASAPI audio engine.
+//! `IASIO` COM object implementation for DryPath backed by the direct WASAPI audio engine.
 
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};

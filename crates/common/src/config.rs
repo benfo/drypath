@@ -398,7 +398,7 @@ impl DriverConfig {
 }
 
 /// Resolves the per-user configuration file path.
-/// Prefers `%APPDATA%\drypath-audio\config.toml`, falling back to `%USERPROFILE%\.config\drypath-audio\config.toml`.
+/// Prefers `%APPDATA%\drypath\config.toml`, falling back to `%USERPROFILE%\.config\drypath\config.toml`.
 pub fn config_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata)

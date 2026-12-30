@@ -52,7 +52,7 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Starts the IPC server listening on the default DryPath Audio pipe (`PIPE_NAME`).
+    /// Starts the IPC server listening on the default DryPath pipe (`PIPE_NAME`).
     pub fn start(handler: Arc<dyn IpcHandler>) -> Result<Self, String> {
         Self::start_on(PIPE_NAME, handler)
     }
@@ -520,7 +520,7 @@ mod tests {
     fn unique_test_pipe() -> String {
         let pid = std::process::id();
         let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\drypath-audio-ipc-test-{pid}-{seq}")
+        format!(r"\\.\pipe\drypath-ipc-test-{pid}-{seq}")
     }
 
     struct MockHandler {

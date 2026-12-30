@@ -1,6 +1,6 @@
-# DryPath Audio — Technical Specification
+# DryPath — Technical Specification
 
-**Product:** DryPath Audio (`DryPath.dll` + `DryPathPanel.exe`)  
+**Product:** DryPath (`DryPath.dll` + `DryPathPanel.exe`)<br>
 **COM CLSID:** `{B739A8BE-E19B-41D2-8935-8644125B2209}`  
 **Target:** Windows 10/11 64-bit (`x86_64`)  
 **Language:** Rust (edition 2024, workspace resolver 3, static MSVC CRT)  
@@ -10,7 +10,7 @@
 
 ## 1. Architecture & Design Decisions
 
-DryPath Audio is a universal Windows ASIO driver backed directly by WASAPI (via the `windows` crate, without PortAudio) and paired with a standalone out-of-process configuration UI.
+DryPath is a universal Windows ASIO driver backed directly by WASAPI (via the `windows` crate, without PortAudio) and paired with a standalone out-of-process configuration UI.
 
 - **Why Rust:** ASIO callbacks run in-process inside the host DAW and require deterministic, allocation-free, pause-free execution plus clean `extern "system"` COM vtables.
 - **Why out-of-process UI:** Rendering a GUI event loop inside `IASIO::controlPanel()` risks conflicts with the host's graphics context, COM apartment, and DPI scaling. Instead, `controlPanel()` focuses an existing `DryPathPanel.exe` window or launches it next to `DryPath.dll`, communicating over a local-only Windows Named Pipe.
@@ -25,7 +25,7 @@ drypath/
 │   ├── common/               # Config schema, constants, IPC framing/client, COM helpers, WASAPI enumeration
 │   ├── driver/               # cdylib (DryPath.dll): COM/IASIO ABI, WASAPI engine, drift, hot-plug, IPC server
 │   └── panel/                # bin (DryPathPanel.exe): eframe/egui GUI, meters, advisor, test tone, theme
-├── installer/                # Inno Setup 6 installer script (DryPathAudio.iss)
+├── installer/                # Inno Setup 6 installer script (DryPath.iss)
 └── scripts/                  # Auto-elevating regsvr32 helpers (register.ps1, unregister.ps1)
 ```
 
@@ -34,7 +34,7 @@ drypath/
 ## 2. `crates/common` — Config & IPC Contract
 
 ### Configuration (`config.toml`)
-Stored per-user at `%APPDATA%\drypath-audio\config.toml` (fallback: `%USERPROFILE%\.config\drypath-audio\config.toml`).
+Stored per-user at `%APPDATA%\drypath\config.toml` (fallback: `%USERPROFILE%\.config\drypath\config.toml`).
 
 - `mode`: `Shared` (default, `IAudioClient3`) | `Exclusive`
 - `output_device_id`: `Option<String>` (`None` uses the Windows default playback endpoint)
@@ -47,14 +47,14 @@ Stored per-user at `%APPDATA%\drypath-audio\config.toml` (fallback: `%USERPROFIL
 - `exclusive_fallback_to_shared`: `bool` (default `false`; falls back on `AUDCLNT_E_DEVICE_IN_USE` / `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`)
 - `host_profiles`: `BTreeMap<String, HostProfileOverride>` under `[host_profiles."App.exe"]`, matched case-insensitively by host executable name (sentinels: `"none"` disables input, `"default"` uses system default output)
 
-### IPC Protocol (`\\.\pipe\drypath-audio`)
+### IPC Protocol (`\\.\pipe\drypath`)
 Length-prefixed (`u32` little-endian, max 1 MiB) JSON frames over local-only (`PIPE_REJECT_REMOTE_CLIENTS`) overlapped Named Pipe I/O:
 
 - **Requests (`IpcRequest`):** `GetStatus`, `GetConfig`, `ListDevices`, `ApplyConfig(DriverConfig)`, `SubscribeTelemetry(bool)`, `ResetXruns`
 - **Responses (`IpcResponse`):**
   - `Status(DriverStatus)`: `active_host`, `streaming`, `negotiated_mode`, `sample_rate`, `actual_period_frames`, `input_latency_ms`, `output_latency_ms`, `xruns`, `exclusive_released_for_idle`, `fallback_reason` (`DeviceInUse` | `ExclusiveNotAllowed` | `LoopbackRequiresShared`), `active_profile`, `output_engine_latency_ms`, `output_buffer_latency_ms`, `input_engine_latency_ms`, `input_buffer_latency_ms`, `drift_ring_latency_ms`, `drift_compensation_active`
   - `Config(DriverConfig)`, `DeviceList(Vec<EndpointInfo>)`, `Telemetry(TelemetrySample)` (`peak_in`, `peak_out`, `ring_fill_ratio`, `drift_ppm`, `ring_target_ratio`), `Ack`, `Error(String)`
-- **Test-tone handoff events:** Named Win32 events `Local\drypath-audio-stop-test-tone` and `Local\drypath-audio-test-tone-released` let `DryPath.dll` ask `DryPathPanel.exe` to stop its direct-WASAPI test tone and release Exclusive mode before the host opens the device.
+- **Test-tone handoff events:** Named Win32 events `Local\drypath-stop-test-tone` and `Local\drypath-test-tone-released` let `DryPath.dll` ask `DryPathPanel.exe` to stop its direct-WASAPI test tone and release Exclusive mode before the host opens the device.
 
 ---
 
@@ -69,7 +69,7 @@ flowchart LR
     conv --> ren["WASAPI Render (IAudioClient3 / Exclusive)"]
 ```
 
-- **COM Exports & Registry:** Exports `DllMain`, `DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, and `DllUnregisterServer`, and embeds Win32 `VS_VERSION_INFO` metadata via `build.rs`. Registers `HKLM\SOFTWARE\Classes\CLSID\{B739A8BE-E19B-41D2-8935-8644125B2209}\InprocServer32` (`ThreadingModel = "Both"`) and `HKLM\SOFTWARE\ASIO\DryPath Audio` (`CLSID`, `Description`).
+- **COM Exports & Registry:** Exports `DllMain`, `DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, and `DllUnregisterServer`, and embeds Win32 `VS_VERSION_INFO` metadata via `build.rs`. Registers `HKLM\SOFTWARE\Classes\CLSID\{B739A8BE-E19B-41D2-8935-8644125B2209}\InprocServer32` (`ThreadingModel = "Both"`) and `HKLM\SOFTWARE\ASIO\DryPath` (`CLSID`, `Description`).
 - **Panic Safety:** Every exported COM and `IASIO` vtable method is wrapped in `std::panic::catch_unwind` (`ffi_guard`) so Rust panics never unwind into the host process.
 - **Real-Time Rules:** All channel buffers and lock-free `rtrb` SPSC ring buffers are pre-allocated in `createBuffers()`. The audio callback path forbids heap allocations, blocking mutexes, logging, and file I/O, and runs on MMCSS `"Pro Audio"` threads (`AvSetMmThreadCharacteristicsW` + `AvSetMmThreadPriority(..., AVRT_PRIORITY_CRITICAL)`).
 - **WASAPI Modes:**

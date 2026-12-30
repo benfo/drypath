@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to **DryPath Audio** are documented in this file.
+All notable changes to **DryPath** are documented in this file.
 
 ## [0.1.0] - 2026-12-29
 
-Initial public release of **DryPath Audio** (`DryPath.dll` + `DryPathPanel.exe`).
+Initial public release of **DryPath** (`DryPath.dll` + `DryPathPanel.exe`).
 
 ### Highlights
 
@@ -15,11 +15,11 @@ Initial public release of **DryPath Audio** (`DryPath.dll` + `DryPathPanel.exe`)
   - Split input/output device bridging over lock-free `rtrb` ring buffers with adaptive PI + Cubic Hermite clock-drift compensation.
   - Desktop audio capture via WASAPI Loopback (`loopback:default` / `loopback:<id>`) with silent render keepalive and automatic Shared Mode fallback on same-device Exclusive conflicts.
   - Device hot-plug watcher (`IMMNotificationClient`) with debounced `kAsioResetRequest` stream recovery.
-  - Local-only overlapped Named Pipe IPC (`\\.\pipe\drypath-audio`) and per-host profile overrides in `%APPDATA%\drypath-audio\config.toml`.
+  - Local-only overlapped Named Pipe IPC (`\\.\pipe\drypath`) and per-host profile overrides in `%APPDATA%\drypath\config.toml`.
 - **Standalone Control Panel (`DryPathPanel.exe`):**
   - Out-of-process native `eframe`/`egui` GUI with OS-following Light/Dark theme, single-instance focus, and inline `(?)` help tooltips.
   - **Audio** tab with live dBFS peak meters, per-host profiles, Audio Mode selector, device & ms-annotated buffer controls, inline Latency Advisor, and collapsible Advanced Settings.
   - **Diagnostics** tab with stacked latency breakdown bar, clock-drift ppm & input buffer health gauges, resettable dropouts counter, direct-WASAPI 440 Hz test tone (with clean DAW preemption handoff), and quick links to Windows Sound settings.
 - **Packaging & Release:**
-  - Windows installer (`DryPathAudio-0.1.0-Setup.exe`) and portable ZIP with static MSVC runtime linkage (no VC++ Redistributable required).
+  - Windows installer (`DryPath-0.1.0-Setup.exe`) and portable ZIP with static MSVC runtime linkage (no VC++ Redistributable required).
   - Embedded Win32 `VS_VERSION_INFO` resources on both `DryPath.dll` and `DryPathPanel.exe`.
