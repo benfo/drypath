@@ -165,25 +165,27 @@
 
   <!-- DryPathPanel.exe Card -->
   <g filter="url(#card-shadow)">
-    <rect x="286" y="312" width="388" height="136" rx="12" fill="#232329" stroke="#354b6e"/>
+    <rect x="286" y="312" width="388" height="124" rx="12" fill="#232329" stroke="#354b6e"/>
   </g>
   <text x="302" y="333" class="mono" font-size="13" font-weight="700" fill="#f2f2f5">DryPathPanel.exe</text>
-  <text x="658" y="333" text-anchor="end" class="sans" font-size="10.5" fill="#82828e">Standalone eframe / egui UI</text>
+  <text x="658" y="333" text-anchor="end" class="sans" font-size="10.5" fill="#82828e">Out-of-process UI (eframe)</text>
   <line x1="302" y1="343" x2="658" y2="343" stroke="#31313a"/>
 
-  <!-- Audio Tab -->
-  <rect x="300" y="354" width="174" height="80" rx="8" fill="#2a2a32" stroke="#383845"/>
-  <text x="313" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Audio Tab</text>
-  <text x="313" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Mode · Devices · Buffer</text>
-  <text x="313" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Host Profiles · Advisor</text>
-  <text x="313" y="422" class="sans" font-size="10" fill="#82828e">Advanced Settings</text>
+  <!-- Panel Modules -->
+  <rect x="300" y="356" width="114" height="62" rx="8" fill="#2a2a32" stroke="#383845"/>
+  <text x="357" y="378" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#63a4ff">Config &amp; Profiles</text>
+  <text x="357" y="396" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">Mode · Devices</text>
+  <text x="357" y="409" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">Buffer · Advisor</text>
 
-  <!-- Diagnostics Tab -->
-  <rect x="486" y="354" width="174" height="80" rx="8" fill="#2a2a32" stroke="#383845"/>
-  <text x="499" y="372" class="sans" font-size="11" font-weight="700" fill="#63a4ff">Diagnostics Tab</text>
-  <text x="499" y="390" class="sans" font-size="10.5" fill="#c8c8d2">Latency Breakdown</text>
-  <text x="499" y="406" class="sans" font-size="10.5" fill="#b6b6c0">Drift · Buffer · Dropouts</text>
-  <text x="499" y="422" class="sans" font-size="10" font-weight="600" fill="#e6ac3c">440 Hz Test Tone</text>
+  <rect x="424" y="356" width="114" height="62" rx="8" fill="#2a2a32" stroke="#383845"/>
+  <text x="481" y="378" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#63a4ff">Live Telemetry</text>
+  <text x="481" y="396" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">Meters · Latency</text>
+  <text x="481" y="409" text-anchor="middle" class="sans" font-size="9.5" fill="#9c9ca8">Drift · Dropouts</text>
+
+  <rect x="548" y="356" width="112" height="62" rx="8" fill="#2b2419" stroke="#544225"/>
+  <text x="604" y="378" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#e6ac3c">Test Tone</text>
+  <text x="604" y="396" text-anchor="middle" class="sans" font-size="9.5" fill="#f2d69b">440 Hz Sine</text>
+  <text x="604" y="409" text-anchor="middle" class="sans" font-size="9.5" fill="#f2d69b">Direct WASAPI</text>
 
   <!-- Cross-Boundary Connections -->
   <!-- Named Pipe IPC -->
@@ -196,7 +198,7 @@
   <line x1="538" y1="250" x2="538" y2="306" stroke="#82828e" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#arrow-muted-start)" marker-end="url(#arrow-muted-end)"/>
   <rect x="545" y="262" width="108" height="32" rx="4" fill="#18181b"/>
   <text x="549" y="275" class="mono" font-size="9.5" fill="#b6b6c0">controlPanel()</text>
-  <text x="549" y="289" class="sans" font-size="9.5" fill="#82828e">launch · tone handoff</text>
+  <text x="549" y="289" class="sans" font-size="9.5" fill="#82828e">launch panel</text>
 
   <!-- config.toml <-> DryPathPanel.exe -->
   <line x1="229" y1="382" x2="281" y2="382" stroke="#82828e" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#arrow-muted-start)" marker-end="url(#arrow-muted-end)"/>
@@ -207,7 +209,7 @@
   <text x="144" y="274" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">load profiles</text>
 
   <!-- Test Tone -> Playback Output -->
-  <path d="M 676 416 C 792 416, 842 374, 842 252" fill="none" stroke="#e6ac3c" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-amber-end)"/>
+  <path d="M 676 396 C 792 396, 842 364, 842 252" fill="none" stroke="#e6ac3c" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-amber-end)"/>
   <text x="748" y="346" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#e6ac3c">Direct WASAPI Test Tone</text>
-  <text x="748" y="361" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">host idle · Win32 stop/release</text>
+  <text x="748" y="361" text-anchor="middle" class="sans" font-size="9.5" fill="#82828e">when host is idle</text>
 </svg>
