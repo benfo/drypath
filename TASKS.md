@@ -26,9 +26,16 @@ cargo build --release --workspace
 
 ---
 
+## First Release Checks
+
+- [ ] **DAW lifecycle:** While audio is playing, open the control panel and apply unchanged settings. Verify playback continues. Change the sample rate, recreate buffers, and repeat start/stop cycles. Check that audio starts promptly and the DAW stays responsive.
+- [ ] **Device recovery:** With a USB interface selected and the panel open, unplug and reconnect it during playback. Test sleep/wake with the DAW open. Verify the host stays responsive and playback either returns or can be restarted cleanly.
+
 ## Future Roadmap (`v0.2+`)
 
 - [x] **System Tray Access:** One lightweight native tray companion while drivers are initialized, click-to-open panel access, and cleanup after the last host releases the driver or crashes.
+- [ ] **Recovery feedback:** Show why a device reset was requested, whether the panel is waiting for the DAW to restart audio, and when streaming resumes.
+- [ ] **Host selection:** Give initialized hosts distinct IPC endpoints and let users select a DAW by name. Show its device and audio mode, and route settings and diagnostics to that host.
 - [ ] **Additional Tray Controls:** Shared/Exclusive/Standby status, mode toggle, and force-release.
 - [ ] **Optional TUI Mode:** Optional `--tui` flag (`ratatui`) sharing `crates/common`.
 - [ ] **Authenticode Code Signing:** Signed installer and driver binaries to eliminate Windows SmartScreen warnings.
