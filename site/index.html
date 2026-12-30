@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DryPath Audio | Free, Low-Latency Windows ASIO Driver</title>
+  <meta name="description" content="DryPath Audio is a free, open-source, low-latency Windows ASIO driver written in Rust. Direct WASAPI Shared and Exclusive modes with a clean out-of-process control panel.">
+  <meta property="og:title" content="DryPath Audio | Free, Low-Latency Windows ASIO Driver">
+  <meta property="og:description" content="Direct-to-WASAPI Windows ASIO driver written in Rust with per-app profiles, desktop loopback, clock-drift sync, and a native control panel.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://benfourie.com/drypath/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="favicon.svg" alt="" width="30" height="30">
+        <span>DryPath Audio</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle color theme" title="Toggle Light / Dark theme">
+          <svg id="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/benfo/drypath" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.38-1.33-1.75-1.33-1.75-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.23 1.84 1.23 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5z"/>
+          </svg>
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span>Free &amp; Open Source · Windows 10/11 64-bit · <span id="release-version">v0.1.0</span></span>
+          </div>
+          <h1>Low-latency ASIO for Windows, straight to WASAPI.</h1>
+          <p class="hero-sub">
+            DryPath Audio is a free Windows ASIO driver that talks directly to your audio hardware through WASAPI. It skips intermediary layers like PortAudio, requires no extra runtimes, and comes with a straightforward control panel.
+          </p>
+
+          <div class="cta-row">
+            <a id="btn-installer" class="btn btn-primary" href="https://github.com/benfo/drypath/releases/download/v0.1.0/DryPathAudio-0.1.0-Setup.exe">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>Download Installer</span>
+            </a>
+            <a id="btn-portable" class="btn btn-secondary" href="https://github.com/benfo/drypath/releases/download/v0.1.0/DryPathAudio-0.1.0-windows-x64-portable.zip">
+              Portable ZIP
+            </a>
+          </div>
+
+          <div class="hero-meta">
+            <span>GPL-3.0-or-later</span>
+            <span>No VC++ Redistributable needed</span>
+            <a href="https://github.com/benfo/drypath/releases" target="_blank" rel="noopener">All Releases &amp; SHA-256</a>
+          </div>
+        </div>
+
+        <!-- Illustrative output-only configuration; values are not live telemetry. -->
+        <div class="panel-window" aria-label="DryPath Audio Control Panel preview">
+          <div class="panel-example">Example configuration · Output only</div>
+          <div class="panel-titlebar">
+            <div class="panel-tabs" role="tablist" aria-label="Control panel preview tabs">
+              <button class="panel-tab active" type="button" role="tab" aria-selected="true" data-preview-tab="audio">Audio</button>
+              <button class="panel-tab" type="button" role="tab" aria-selected="false" data-preview-tab="diagnostics">Diagnostics</button>
+            </div>
+            <span class="status-pill"><span class="status-dot"></span>Streaming · reaper.exe</span>
+          </div>
+
+          <div class="panel-panes">
+            <div class="panel-body is-active" data-preview-pane="audio" aria-hidden="false">
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span>Live Status</span>
+                  <span class="mono-val">48000 Hz · 64 frames</span>
+                </div>
+
+                <div class="panel-stats">
+                  <div class="kpi-tile">
+                    <div class="stat-label">MODE</div>
+                    <div class="stat-val">Exclusive</div>
+                    <div class="stat-sub">48000 Hz</div>
+                  </div>
+                  <div class="kpi-tile">
+                    <div class="stat-label">OUTPUT LATENCY</div>
+                    <div class="stat-val">6.00 ms</div>
+                    <div class="stat-sub">64 frames</div>
+                  </div>
+                  <div class="kpi-tile">
+                    <div class="stat-label">DROPOUTS</div>
+                    <div class="stat-val stat-ok">0</div>
+                    <div class="stat-sub">Clean stream</div>
+                  </div>
+                </div>
+
+                <div class="meters-block">
+                  <div class="meter-row">
+                    <span>Out</span>
+                    <div class="meter-track"><div class="meter-fill meter-out"></div></div>
+                    <span class="mono-val">-8.4 dB</span>
+                  </div>
+                  <div class="meter-scale" aria-hidden="true">
+                    <span>-60</span>
+                    <span>-48</span>
+                    <span>-24</span>
+                    <span>-12</span>
+                    <span>-6</span>
+                    <span>0 dB</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span>Setup</span>
+                  <span class="mono-val">Profile: reaper.exe</span>
+                </div>
+
+                <div class="kv-row">
+                  <span>Audio Mode</span>
+                  <div class="mode-seg" aria-hidden="true">
+                    <div class="mode-opt">Shared</div>
+                    <div class="mode-opt active">Exclusive</div>
+                  </div>
+                </div>
+                <div class="kv-row">
+                  <span>Output Device</span>
+                  <span class="kv-pill">Headphones · Default</span>
+                </div>
+                <div class="kv-row">
+                  <span>Input Device</span>
+                  <span class="kv-pill">Disabled</span>
+                </div>
+                <div class="kv-row">
+                  <span>Buffer Size</span>
+                  <span class="kv-pill">64 frames (1.3 ms)</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-body" data-preview-pane="diagnostics" aria-hidden="true">
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span>Latency Breakdown</span>
+                  <span class="mono-val">6.00 ms output</span>
+                </div>
+                <div class="latency-bar" aria-hidden="true">
+                  <div class="lat-engine"></div>
+                  <div class="lat-buffer"></div>
+                </div>
+                <div class="lat-tiles">
+                  <div class="lat-tile">
+                    <div class="lat-tile-lbl"><i class="dot dot-engine"></i>ENGINE</div>
+                    <div class="lat-tile-val">3.00 ms</div>
+                  </div>
+                  <div class="lat-tile">
+                    <div class="lat-tile-lbl"><i class="dot dot-buffer"></i>BUFFER</div>
+                    <div class="lat-tile-val">3.00 ms</div>
+                  </div>
+                  <div class="lat-tile">
+                    <div class="lat-tile-lbl">TOTAL OUTPUT</div>
+                    <div class="lat-tile-val accent-val">6.00 ms</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span>Clock &amp; Buffer Health</span>
+                  <span class="mono-val stat-ok">Healthy</span>
+                </div>
+                <div class="kv-row">
+                  <span>Dropouts</span>
+                  <span class="kv-pill stat-ok">0</span>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span>Test Tone</span>
+                  <span class="mono-val">440 Hz · -18 dBFS</span>
+                </div>
+                <div class="tone-row">
+                  <span class="mini-btn">Play Test Tone</span>
+                  <div class="mode-seg tone-seg" aria-hidden="true">
+                    <div class="mode-opt active">Both</div>
+                    <div class="mode-opt">L</div>
+                    <div class="mode-opt">R</div>
+                  </div>
+                </div>
+                <div class="meter-row">
+                  <span>Out</span>
+                  <div class="meter-track"><div class="meter-fill meter-out"></div></div>
+                  <span class="mono-val">-7.5 dB</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-footer">
+            <span class="panel-footer-msg">Connected to reaper.exe</span>
+            <div class="panel-footer-btns" aria-hidden="true">
+              <span class="mini-btn">Reset to Global</span>
+              <span class="mini-btn primary">Apply &amp; Save</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>What it does</h2>
+          <p>DryPath connects your DAW straight to Windows audio, with settings that stay simple unless you want to tune them.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            </div>
+            <h3>Shared and Exclusive Modes</h3>
+            <p>Use low-latency Shared Mode when you want YouTube or Discord playing alongside your DAW, or switch to Exclusive Mode for direct hardware access and the lowest delay.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+            </div>
+            <h3>Steady Audio Callbacks</h3>
+            <p>Built in Rust with Pro Audio thread priority and no allocations during playback, so your stream stays glitch-free even at small buffer sizes.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+            </div>
+            <h3>Per-App Profiles</h3>
+            <p>Save separate settings for different apps, such as Exclusive 64-frame output for Reaper and Shared mode for practice tools. DryPath switches automatically when each app opens.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            </div>
+            <h3>Mix Any Input and Output</h3>
+            <p>Pair a USB microphone with separate headphones or speakers. Built-in clock drift compensation keeps separate devices in sync without crackles.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+            </div>
+            <h3>Desktop Audio Loopback</h3>
+            <p>Record audio playing from your browser, Spotify, or any Windows app straight into your DAW without installing virtual cables.</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+            </div>
+            <h3>Clear Diagnostics and Test Tone</h3>
+            <p>See your real latency breakdown, dropout count, and buffer health at a glance, and check your output anytime with a built-in 440 Hz test tone.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Install in three steps</h2>
+          <p>Works with any 64-bit ASIO app on Windows 10 and Windows 11.</p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="card">
+            <div class="step-num">1</div>
+            <h3>Run the Installer</h3>
+            <p>Run <code>DryPathAudio-0.1.0-Setup.exe</code>. It installs the driver and control panel, registers the 64-bit ASIO device, and adds a Start Menu shortcut.</p>
+          </div>
+          <div class="card">
+            <div class="step-num">2</div>
+            <h3>Select DryPath Audio</h3>
+            <p>Open your DAW's audio settings, choose <strong>ASIO</strong> as the driver type, and pick <strong>DryPath Audio</strong> from the device list.</p>
+          </div>
+          <div class="card">
+            <div class="step-num">3</div>
+            <h3>Adjust and Play</h3>
+            <p>Click <strong>Control Panel</strong> in your DAW (or open it from the Start Menu) to pick your devices, buffer size, or audio mode.</p>
+          </div>
+        </div>
+
+        <div class="callout" role="note">
+          <svg class="callout-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <div>
+            <strong>Windows SmartScreen note:</strong> Early releases are not code-signed yet, so Windows may show <em>"Windows protected your PC"</em> on first run. Click <strong>More info → Run anyway</strong>, check the file against <code>SHA256SUMS.txt</code> on GitHub Releases, or build from source with <code>cargo build --release --workspace</code>.
+          </div>
+        </div>
+
+        <div class="daw-pills" aria-label="Compatible audio hosts">
+          <span class="daw-pill">REAPER</span>
+          <span class="daw-pill">Ableton Live</span>
+          <span class="daw-pill">FL Studio</span>
+          <span class="daw-pill">Cubase</span>
+          <span class="daw-pill">Studio One</span>
+          <span class="daw-pill">Bitwig Studio</span>
+          <span class="daw-pill">Melodics</span>
+          <span class="daw-pill">Standalone Synths and Amp Sims</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>FAQ</h2>
+        </div>
+
+        <div class="faq-grid">
+          <div class="faq-item">
+            <h3>Shared Mode vs. Exclusive Mode?</h3>
+            <p><strong>Shared Mode</strong> lets YouTube, Discord, and your DAW play at the same time. <strong>Exclusive Mode</strong> gives your DAW direct hardware access for the lowest latency and releases the device automatically when you stop playing.</p>
+          </div>
+          <div class="faq-item">
+            <h3>What happens if I unplug my headphones or interface?</h3>
+            <p>DryPath watches for device changes and asks your DAW to reset the audio stream cleanly instead of hanging or crashing.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Does it need 32-bit hosts or extra runtimes?</h3>
+            <p>DryPath Audio targets 64-bit (<code>x86_64</code>) Windows 10 and Windows 11 apps. Everything is statically linked, so you do not need any extra runtime packages.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Is it free?</h3>
+            <p>Yes. DryPath Audio is free and open source under <strong>GPL-3.0-or-later</strong>. Use it with any free or commercial DAW, or read and modify the source on GitHub.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-row">
+        <div class="brand">
+          <img src="favicon.svg" alt="" width="24" height="24">
+          <span>DryPath Audio</span>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/benfo/drypath" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/benfo/drypath/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/benfo/drypath/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
+          <a href="https://github.com/benfo/drypath/issues" target="_blank" rel="noopener">Report an Issue</a>
+          <a href="https://github.com/benfo/drypath/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0 License</a>
+          <a href="https://benfourie.com">benfourie.com</a>
+        </div>
+      </div>
+      <p class="trademark">
+        ASIO is a trademark and software of Steinberg Media Technologies GmbH. DryPath Audio is an independent open-source project and is not affiliated with or endorsed by Steinberg.
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var btn = document.getElementById("theme-toggle");
+
+      function currentTheme() {
+        var stored = localStorage.getItem("drypath-theme");
+        if (stored === "light" || stored === "dark") return stored;
+        return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+
+      function applyTheme(theme) {
+        root.setAttribute("data-theme", theme);
+      }
+
+      applyTheme(currentTheme());
+
+      if (btn) {
+        btn.addEventListener("click", function () {
+          var next = currentTheme() === "dark" ? "light" : "dark";
+          localStorage.setItem("drypath-theme", next);
+          applyTheme(next);
+        });
+      }
+
+      // Interactive Audio / Diagnostics tabs in the hero control-panel preview.
+      var previewTabs = document.querySelectorAll("[data-preview-tab]");
+      var previewPanes = document.querySelectorAll("[data-preview-pane]");
+      previewTabs.forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          var target = tab.getAttribute("data-preview-tab");
+          previewTabs.forEach(function (t) {
+            var active = t === tab;
+            t.classList.toggle("active", active);
+            t.setAttribute("aria-selected", active ? "true" : "false");
+          });
+          previewPanes.forEach(function (pane) {
+            var active = pane.getAttribute("data-preview-pane") === target;
+            pane.classList.toggle("is-active", active);
+            pane.setAttribute("aria-hidden", active ? "false" : "true");
+          });
+        });
+      });
+
+      // Progressively update download links to the latest published GitHub Release when available.
+      fetch("https://api.github.com/repos/benfo/drypath/releases/latest")
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rel) {
+          if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
+          var verEl = document.getElementById("release-version");
+          if (verEl) verEl.textContent = rel.tag_name;
+          var setup = rel.assets.find(function (a) { return /Setup\.exe$/i.test(a.name); });
+          var zip = rel.assets.find(function (a) { return /portable\.zip$/i.test(a.name); });
+          var setupBtn = document.getElementById("btn-installer");
+          var zipBtn = document.getElementById("btn-portable");
+          if (setup && setupBtn) setupBtn.href = setup.browser_download_url;
+          if (zip && zipBtn) zipBtn.href = zip.browser_download_url;
+        })
+        .catch(function () {});
+    })();
+  </script>
+</body>
+</html>
