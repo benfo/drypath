@@ -570,7 +570,7 @@ fn draw_latency_kpi_tile(
 ) {
     let response = theme::kpi_tile(
         ui,
-        egui::vec2(width, theme::KPI_HEIGHT),
+        width,
         theme::KpiTile {
             label,
             marker: swatch,

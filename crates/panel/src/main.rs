@@ -718,7 +718,7 @@ impl DryPathPanelApp {
 
         theme::section_with_meta(ui, "Live Status", live_meta.as_deref(), None, |ui| {
             if let Some(status) = self.status.clone() {
-                use theme::{KPI_GAP, KPI_HEIGHT};
+                use theme::KPI_GAP;
                 let avail_w = ui.available_width();
                 let tile_w = ((avail_w - KPI_GAP * 2.0) / 3.0).floor().max(116.0);
                 let last_tile_w = (avail_w - KPI_GAP * 2.0 - tile_w * 2.0).max(tile_w);
@@ -778,7 +778,7 @@ impl DryPathPanelApp {
 
                     theme::kpi_tile(
                         ui,
-                        egui::vec2(tile_w, KPI_HEIGHT),
+                        tile_w,
                         theme::KpiTile {
                             label: "MODE",
                             subtitle: Some(&mode_sub),
@@ -799,7 +799,7 @@ impl DryPathPanelApp {
 
                     theme::kpi_tile(
                         ui,
-                        egui::vec2(tile_w, KPI_HEIGHT),
+                        tile_w,
                         theme::KpiTile {
                             label: lat_title,
                             subtitle: Some(&lat_sub),
@@ -816,7 +816,7 @@ impl DryPathPanelApp {
 
                     theme::kpi_tile(
                         ui,
-                        egui::vec2(last_tile_w, KPI_HEIGHT),
+                        last_tile_w,
                         theme::KpiTile {
                             label: "DROPOUTS",
                             help: Some(HELP_DROPOUTS),

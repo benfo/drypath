@@ -573,7 +573,6 @@ pub fn banner_callout(
         .rect_filled(stripe, CornerRadius::same(2), accent);
 }
 
-pub const KPI_HEIGHT: f32 = 70.0;
 pub const KPI_GAP: f32 = 8.0;
 
 #[derive(Default)]
@@ -594,19 +593,20 @@ pub fn kpi_value(text: impl Into<String>, color: Color32) -> egui::RichText {
         .color(color)
 }
 
-/// Fixed-height recessed KPI stat tile so sibling tiles share identical top/bottom edges
-/// and consistent internal baselines regardless of font metrics or inline actions.
+/// Recessed KPI tile with shared baselines and an optional, fully collapsible subtitle row.
 pub fn kpi_tile(
     ui: &mut egui::Ui,
-    size: Vec2,
+    width: f32,
     tile: KpiTile<'_>,
     header_extra: impl FnOnce(&mut egui::Ui),
     value: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let p = palette(ui);
     // Shared 8px horizontal / 7px vertical padding, plus the 1px frame stroke.
-    let inner_w = (size.x - 18.0).max(60.0);
-    let inner_h = (size.y - 16.0).max(40.0);
+    let inner_w = (width - 18.0).max(60.0);
+    let subtitle = tile.subtitle.filter(|text| !text.trim().is_empty());
+    let header_height = tile.header_height.max(16.0);
+    let inner_h = header_height + 2.0 + 20.0 + if subtitle.is_some() { 16.0 } else { 0.0 };
     egui::Frame::new()
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0, p.border_subtle))
@@ -623,7 +623,7 @@ pub fn kpi_tile(
                     ui.spacing_mut().item_spacing.y = 2.0;
 
                     // Line 1: fixed-height header row (label + optional help + optional action)
-                    kpi_row(ui, inner_w, tile.header_height.max(16.0), |ui| {
+                    kpi_row(ui, inner_w, header_height, |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         ui.spacing_mut().interact_size.y = 16.0;
                         ui.spacing_mut().button_padding = Vec2::new(4.0, 0.0);
@@ -647,7 +647,7 @@ pub fn kpi_tile(
                     kpi_row(ui, inner_w, 20.0, value);
 
                     // Line 3: fixed-height muted subtitle row
-                    if let Some(subtitle) = tile.subtitle {
+                    if let Some(subtitle) = subtitle {
                         kpi_row(ui, inner_w, 14.0, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -847,19 +847,21 @@ mod kpi_tests {
     use super::*;
 
     #[test]
-    fn cards_keep_the_same_size_with_subtitles_and_wrapped_headers() {
+    fn cards_collapse_missing_subtitles_and_allow_wrapped_headers() {
         let ctx = egui::Context::default();
         install(&ctx);
         for _ in 0..3 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                for (label, subtitle, marker, header_height) in [
-                    ("MODE", Some("48000 Hz"), None, 16.0),
-                    ("ENGINE", None, Some(DARK.info), 16.0),
-                    ("INPUT SYNC BUFFER", None, Some(DARK.warning), 28.0),
+                for (label, subtitle, marker, header_height, expected_height) in [
+                    ("MODE", Some("48000 Hz"), None, 16.0, 70.0),
+                    ("ENGINE", None, Some(DARK.info), 16.0, 54.0),
+                    ("BUFFER", Some(""), None, 16.0, 54.0),
+                    ("TOTAL OUTPUT", Some("  "), None, 16.0, 54.0),
+                    ("INPUT SYNC BUFFER", None, Some(DARK.warning), 28.0, 66.0),
                 ] {
                     let response = kpi_tile(
                         ui,
-                        Vec2::new(112.0, KPI_HEIGHT),
+                        112.0,
                         KpiTile {
                             label,
                             subtitle,
@@ -878,7 +880,7 @@ mod kpi_tests {
                         response.rect
                     );
                     assert!(
-                        (response.rect.height() - KPI_HEIGHT).abs() <= 0.5,
+                        (response.rect.height() - expected_height).abs() <= 0.5,
                         "{label}: {:?}",
                         response.rect
                     );
