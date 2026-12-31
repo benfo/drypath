@@ -53,7 +53,7 @@
           </div>
           <h1>Low-latency ASIO for Windows, straight to WASAPI.</h1>
           <p class="hero-sub">
-            DryPath is a free Windows ASIO driver that talks directly to your audio hardware through WASAPI. It skips intermediary layers like PortAudio, requires no extra runtimes, and comes with a straightforward control panel.
+            DryPath gives ASIO-only apps like Ableton Live low-latency audio on built-in sound cards, USB headsets, and mics without a dedicated audio interface. It talks directly to Windows WASAPI and needs no extra runtimes.
           </p>
 
           <div class="cta-row">
@@ -233,7 +233,7 @@
       <div class="container">
         <div class="section-head">
           <h2>What it does</h2>
-          <p>DryPath connects your DAW straight to Windows audio, with settings that stay simple unless you want to tune them.</p>
+          <p>DryPath connects your DAW straight to Windows audio, with low-latency routing and per-app settings built in.</p>
         </div>
 
         <div class="feature-grid">
@@ -242,7 +242,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
             </div>
             <h3>Shared and Exclusive Modes</h3>
-            <p>Use low-latency Shared Mode when you want YouTube or Discord playing alongside your DAW, or switch to Exclusive Mode for direct hardware access and the lowest delay.</p>
+            <p>Supports low-latency Shared Mode so YouTube or Discord can play alongside your DAW, and Exclusive Mode for direct hardware access and the lowest delay (other Windows audio is muted while streaming).</p>
           </article>
 
           <article class="card">
@@ -258,7 +258,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
             </div>
             <h3>Per-App Profiles</h3>
-            <p>Save separate settings for different apps, such as Exclusive 64-frame output for Reaper and Shared mode for practice tools. DryPath switches automatically when each app opens.</p>
+            <p>Keeps separate settings for different apps, such as Exclusive 64-frame output for Reaper and Shared mode for practice tools, and switches automatically when each app opens.</p>
           </article>
 
           <article class="card">
@@ -266,7 +266,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
             </div>
             <h3>Mix Any Input and Output</h3>
-            <p>Pair a USB microphone with separate headphones or speakers. Built-in clock drift compensation keeps separate devices in sync without crackles.</p>
+            <p>Combines any Windows input and output, such as a USB microphone with separate headphones or speakers, using built-in clock drift compensation to keep them in sync without crackles.</p>
           </article>
 
           <article class="card">
@@ -274,7 +274,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
             </div>
             <h3>Desktop Audio Loopback</h3>
-            <p>Record audio playing from your browser, Spotify, or any Windows app straight into your DAW without installing virtual cables.</p>
+            <p>Captures audio playing from your browser, Spotify, or any Windows app directly into your DAW as a loopback input, with no virtual audio cables required.</p>
           </article>
 
           <article class="card">
@@ -282,7 +282,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
             </div>
             <h3>Clear Diagnostics and Test Tone</h3>
-            <p>See your real latency breakdown, dropout count, and buffer health at a glance, and check your output anytime with a built-in 440 Hz test tone.</p>
+            <p>Reports your real latency breakdown, dropout count, and buffer health at a glance, and includes a built-in 440 Hz test tone to verify audio output.</p>
           </article>
         </div>
       </div>
@@ -341,20 +341,37 @@
       <div class="container">
         <div class="section-head">
           <h2>FAQ</h2>
+          <p>Common questions about compatibility, choosing modes, and everyday use.</p>
         </div>
 
         <div class="faq-grid">
           <div class="faq-item">
+            <h3>Why do I need an ASIO driver on Windows?</h3>
+            <p>Standard Windows audio (MME and DirectX) adds noticeable delay, which makes live playing, MIDI input, or monitoring feel sluggish. Many DAWs, including Ableton Live and Cubase, still require ASIO for low-latency audio on Windows, and onboard audio or USB headsets do not ship with an ASIO driver.</p>
+          </div>
+          <div class="faq-item">
+            <h3>Do I need DryPath if I have an audio interface?</h3>
+            <p>If your interface includes its own manufacturer ASIO driver (such as Focusrite, RME, or Audient), use that for direct hardware access. DryPath is built for onboard sound chips, USB mics or headsets, HDMI/Bluetooth outputs, and mixing separate input and output devices. Keep in mind that wireless and Bluetooth headsets add their own radio latency outside the driver, so wired headphones or speakers are best for live playing and monitoring.</p>
+          </div>
+          <div class="faq-item">
             <h3>Shared Mode vs. Exclusive Mode?</h3>
-            <p><strong>Shared Mode</strong> lets YouTube, Discord, and your DAW play at the same time. <strong>Exclusive Mode</strong> gives your DAW direct hardware access for the lowest latency and releases the device automatically when you stop playing.</p>
+            <p>Choose <strong>Shared Mode</strong> for practice, mixing, or playing along to YouTube and Discord; it keeps other Windows audio audible at low latency (such as 128 frames, depending on your audio driver). Choose <strong>Exclusive Mode</strong> for recording with live monitoring or bit-perfect playback; it bypasses the Windows mixer for the lowest delay, muting other Windows audio while streaming and releasing the device when idle. With <strong>Per-App Profiles</strong>, you can keep Shared Mode as your default and switch to Exclusive Mode only for your recording DAW.</p>
+          </div>
+          <div class="faq-item">
+            <h3>How do I record desktop audio (loopback)?</h3>
+            <p>Select a <strong>Desktop Audio (Loopback)</strong> input in the DryPath Control Panel, then arm an audio track in your DAW. Turn off DAW track monitoring when recording your active output device to avoid feedback.</p>
+          </div>
+          <div class="faq-item">
+            <h3>How do I change buffer size or set up per-app profiles?</h3>
+            <p>Open the DryPath Control Panel from your DAW, the Start Menu, or the system tray while streaming. Changes apply to the currently connected app's profile when you click <strong>Apply &amp; Save</strong>, or to your global defaults when no DAW is connected.</p>
           </div>
           <div class="faq-item">
             <h3>What happens if I unplug my headphones or interface?</h3>
             <p>DryPath watches for device changes and asks your DAW to reset the audio stream cleanly instead of hanging or crashing.</p>
           </div>
           <div class="faq-item">
-            <h3>Does it need 32-bit hosts or extra runtimes?</h3>
-            <p>DryPath targets 64-bit (<code>x86_64</code>) Windows 10 and Windows 11 apps. Everything is statically linked, so you do not need any extra runtime packages.</p>
+            <h3>Does it work with 32-bit apps or need extra runtimes?</h3>
+            <p>DryPath is 64-bit only, so it works with 64-bit Windows 10 and Windows 11 apps (not older 32-bit-only apps). There are no extra runtimes like the Visual C++ Redistributable to install.</p>
           </div>
           <div class="faq-item">
             <h3>Is it free?</h3>
