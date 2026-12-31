@@ -4,23 +4,11 @@ A free, low-latency, hardware-agnostic Windows ASIO driver written in Rust. It t
 
 ## Features
 
-- Direct WASAPI engine supporting low-latency Shared Mode via `IAudioClient3` (with Raw Mode and 1-period pacing) and bit-perfect Exclusive Mode (with aligned buffer probing, optional Exclusive-to-Shared fallback, and idle auto-release).
-- Zero-allocation audio callback path with MMCSS `"Pro Audio"` thread scheduling at critical priority, panic isolation across every COM/ASIO boundary, and hardware-derived latency reporting.
-- Separate input and output devices bridged by lock-free `rtrb` ring buffers with adaptive clock-drift compensation (Cubic Hermite resampling), plus WASAPI Loopback capture for recording desktop audio.
-- Device hot-plug recovery that watches Windows audio endpoint changes via `IMMNotificationClient` and requests a host reset (`kAsioResetRequest`) on disconnect or default-device changes.
-- Out-of-process `eframe`/`egui` control panel connected over a local-only Named Pipe (`\\.\pipe\drypath`) with per-host auto profiles, live dBFS meters, inline `(?)` help tooltips, clock-drift and latency diagnostics, an inline latency advisor, and a 440 Hz test tone.
-
-## Download and install
-
-1. Download `DryPath-0.1.0-Setup.exe` from the [Releases](https://github.com/benfo/drypath/releases) page (or [benfourie.com/drypath](https://benfourie.com/drypath)).
-2. Run the installer. It installs `DryPath.dll` and `DryPathPanel.exe` to `C:\Program Files\DryPath\`, registers the 64-bit ASIO driver automatically, and adds DryPath Control Panel to the Start Menu.
-3. Open your DAW or music app and select DryPath as your ASIO device.
-
-While an application has DryPath initialized, a system tray icon gives you quick access to the control panel. Left-click the icon to open or focus the panel, or use its right-click menu. Closing the panel leaves audio running, and the tray icon disappears when the last host releases the driver (including after a host crash). The tray does not run at Windows startup, and you can still open the panel manually at any time.
-
-> Because early open-source releases are not yet Authenticode-signed, Windows Defender SmartScreen may display "Windows protected your PC" on first run. Click "More info", then "Run anyway". You can verify the download against `SHA256SUMS.txt` on the release page, or build from source below.
-
-A portable ZIP (`DryPath-0.1.0-windows-x64-portable.zip`) is also included on each release with `register.ps1` and `unregister.ps1` helpers. No separate Visual C++ Redistributable is required.
+- Direct WASAPI engine with Shared Mode (`IAudioClient3`, Raw Mode, 1-period pacing) and Exclusive Mode (mixer bypass, aligned buffer probing, optional Shared fallback, idle auto-release).
+- Pre-allocated real-time audio path with MMCSS `"Pro Audio"` critical-priority scheduling, panic isolation across COM/ASIO boundaries, and hardware-derived latency reporting.
+- Split input/output routing over lock-free `rtrb` ring buffers with adaptive clock-drift resampling, plus WASAPI Loopback capture.
+- Device hot-plug recovery via `IMMNotificationClient` and debounced `kAsioResetRequest` dispatch.
+- Out-of-process `eframe`/`egui` control panel over a local-only Named Pipe (`\\.\pipe\drypath`) with per-host profiles, dBFS meters, latency/drift diagnostics, and a 440 Hz test tone.
 
 ## Architecture
 
@@ -95,7 +83,7 @@ Setting `input_device_id = "loopback:default"` (or selecting a "Desktop Audio (L
 | `installer/` | Inno Setup 6 Windows installer script (`DryPath.iss`). |
 | `scripts/` | Auto-elevating `register.ps1` and `unregister.ps1` helpers. |
 
-See [rust_asio_driver_spec.md](rust_asio_driver_spec.md) for the technical specification, [CHANGELOG.md](CHANGELOG.md) for release history, and [TASKS.md](TASKS.md) for implementation status and roadmap.
+See [rust_asio_driver_spec.md](rust_asio_driver_spec.md) for the technical specification and [TASKS.md](TASKS.md) for implementation status and roadmap.
 
 ## Development
 
@@ -114,4 +102,4 @@ cargo run -p drypath-panel
 
 Licensed under [GPL-3.0-or-later](LICENSE).
 
-ASIO is a trademark and software of Steinberg Media Technologies GmbH. DryPath is an independent project and is not affiliated with or endorsed by Steinberg.
+ASIO is a trademark of Steinberg Media Technologies GmbH. DryPath is not affiliated with or endorsed by Steinberg.
